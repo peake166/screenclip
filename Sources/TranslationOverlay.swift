@@ -4,6 +4,9 @@ import AppKit
     var onSettings: (() -> Void)?
     var onRecapture: (() -> Void)?
     var onClose: (() -> Void)?
+    var onClipboardWrite: (() -> Void)?
+    var isPresentingPopover: Bool { canvas?.hasOpenPopover == true }
+    func dismissExpandedPopover() { canvas?.dismissExpanded() }
     private let store: TranslationSettingsStore
     private let system = SystemTranslation()
     private let cloud = CloudTranslation()
@@ -134,7 +137,9 @@ import AppKit
         guard original ? !workflow.original.isEmpty : workflow.phase == .finished else { return }
         let text = original ? workflow.original : workflow.translated
         board.clearContents()
-        toolbar?.status.stringValue = board.setString(text, forType: .string)
+        let copied = board.setString(text, forType: .string)
+        if copied { onClipboardWrite?() }
+        toolbar?.status.stringValue = copied
             ? (original ? "已复制原文" : "已复制译文") : "复制失败，请重试。"
     }
 
@@ -228,6 +233,7 @@ import AppKit
     private var lastDocument: OCRDocument?
     private var lastTranslations: [Int: String] = [:]
     private var popover: NSPopover?
+    var hasOpenPopover: Bool { popover?.isShown == true }
     private(set) var overflowCount = 0
 
     init(image: Raster, size: CGSize) {

@@ -9,7 +9,9 @@ final class ClipboardHistorySettingsWindow: NSWindow, NSTableViewDataSource, NST
     private let table = NSTableView()
     private let days = [1, 7, 30, 90], counts = [50, 100, 200, 500, 1000, 5000, 10000]
     private let capacities = [256 * 1024 * 1024, 1024 * 1024 * 1024, 2 * 1024 * 1024 * 1024]
-    private var applications: [(id: String, name: String)] { draft.excludedApplications.map { ($0.key, $0.value) }.sorted { $0.name < $1.name } }
+    private var applications: [(id: String, name: String)] {
+        draft.excludedApplications.map { ($0.key, $0.value) }.sorted { ($0.name, $0.id) < ($1.name, $1.id) }
+    }
     var onSave: ((ClipboardHistorySettings) -> Void)?
 
     init(settings: ClipboardHistorySettings) {

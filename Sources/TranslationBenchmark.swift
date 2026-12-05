@@ -44,7 +44,7 @@ final class TranslationBenchmark {
         self.settings = settings; self.keys = keys; self.timeout = timeout; self.spacing = spacing; self.now = now
         sample = Self.sample(for: settings.target)
         entries = Self.candidates(settings: settings, keys: keys).map { TranslationBenchmarkEntry(candidate: $0) }
-        let cloud = CloudTranslation()
+        let cloud = CloudTranslation(cooldownPrefix: "benchmark:")
         translate = translator ?? { text, config, key in try await cloud.translate(text, settings: config, key: key) }
     }
 

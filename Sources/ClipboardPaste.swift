@@ -16,13 +16,30 @@ struct ClipboardPasteTarget {
     var name: String { application.localizedName ?? "原应用" }
     var windowStillMatches: Bool {
         let pid = application.processIdentifier
+        let currentElement = Self.attribute(kAXFocusedUIElementAttribute, of: pid)
+        if let currentElement, Self.isSecureTextField(currentElement) { return false }
         if let focusedWindow {
-            guard let current = Self.attribute(kAXFocusedWindowAttribute, of: pid), CFEqual(focusedWindow, current) else { return false }
+            guard let currentWindow = Self.attribute(kAXFocusedWindowAttribute, of: pid),
+                  CFEqual(focusedWindow, currentWindow) else { return false }
+            // Within the exact same verified window, allow Electron/Chrome AX wrapper recreation
+            // while still blocking secure password fields above.
+            return true
         }
         if let focusedElement {
-            guard let current = Self.attribute(kAXFocusedUIElementAttribute, of: pid), CFEqual(focusedElement, current) else { return false }
+            guard let currentElement, CFEqual(focusedElement, currentElement) else { return false }
+            return true
         }
+        // When an app exposes neither AX window nor element within 150ms (e.g., Terminal/SDL),
+        // rely on frontmost PID, IsSecureEventInputEnabled(), live secure-field check, and changeCount.
         return true
+    }
+    private static func isSecureTextField(_ element: AXUIElement) -> Bool {
+        var subrole: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &subrole) == .success,
+           let value = subrole as? String, value == kAXSecureTextFieldSubrole {
+            return true
+        }
+        return false
     }
     private static func attribute(_ attribute: String, of pid: pid_t) -> AXUIElement? {
         guard AXIsProcessTrusted() else { return nil }
@@ -42,13 +59,18 @@ enum ClipboardPasteDecision: Equatable {
 /// A bounded, cancellable focus check. A successful event post is never retried automatically.
 enum ClipboardPastePolicy {
     static func decide(trusted: Bool, targetRunning: Bool, targetFrontmost: Bool, previouslyFrontmost: Bool,
-                       windowMatches: Bool, modifiersReleased: Bool, secureInput: Bool, elapsed: TimeInterval) -> ClipboardPasteDecision {
+                       windowMatches: Bool, modifiersReleased: Bool, secureInput: Bool, elapsed: TimeInterval,
+                       pasteboardUnchanged: Bool = true, frontmostElapsed: TimeInterval = 1.0) -> ClipboardPasteDecision {
         guard trusted else { return .permission }
         guard targetRunning else { return .targetGone }
-        guard windowMatches else { return .targetChanged }
+        guard pasteboardUnchanged else { return .targetChanged }
         guard !secureInput else { return .secureInput }
         if previouslyFrontmost && !targetFrontmost { return .targetChanged }
         if elapsed >= 1.2 { return .timedOut }
+        if !windowMatches {
+            // Give Electron/Chrome up to 400ms after reactivation for AX focus to settle.
+            return targetFrontmost && frontmostElapsed < 0.40 ? .wait : .targetChanged
+        }
         return targetFrontmost && modifiersReleased ? .send : .wait
     }
 }
@@ -87,7 +109,7 @@ final class ClipboardPaster {
     enum Outcome { case sent, copiedOnly(String), needsPermission }
     private var task: Task<Void, Never>?
     func cancel() { task?.cancel(); task = nil }
-    func paste(to target: ClipboardPasteTarget?, completion: @escaping (Outcome) -> Void) {
+    func paste(to target: ClipboardPasteTarget?, expectedChangeCount: Int? = nil, completion: @escaping (Outcome) -> Void) {
         cancel()
         guard let target, target.application.processIdentifier != ProcessInfo.processInfo.processIdentifier else {
             completion(.copiedOnly("已复制 · 请到输入框按 ⌘V 粘贴")); return
@@ -97,21 +119,29 @@ final class ClipboardPaster {
         task = Task { [weak self] in
             let start = ProcessInfo.processInfo.systemUptime
             var previouslyFrontmost = false
+            var frontmostSince: TimeInterval?
             while !Task.isCancelled {
+                let now = ProcessInfo.processInfo.systemUptime
                 let frontmost = NSWorkspace.shared.frontmostApplication?.processIdentifier == target.application.processIdentifier
+                if frontmost, frontmostSince == nil { frontmostSince = now }
+                let frontmostElapsed = frontmostSince.map { now - $0 } ?? 0
                 let modifiers = CGEventSource.flagsState(.combinedSessionState)
                     .intersection([.maskCommand, .maskControl, .maskAlternate, .maskShift])
+                let pasteboardOK = expectedChangeCount.map { NSPasteboard.general.changeCount == $0 } ?? true
                 let decision = ClipboardPastePolicy.decide(trusted: AXIsProcessTrusted(),
                     targetRunning: !target.application.isTerminated, targetFrontmost: frontmost,
                     previouslyFrontmost: previouslyFrontmost, windowMatches: frontmost && modifiers.isEmpty ? target.windowStillMatches : true,
                     modifiersReleased: modifiers.isEmpty, secureInput: IsSecureEventInputEnabled(),
-                    elapsed: ProcessInfo.processInfo.systemUptime - start)
+                    elapsed: now - start, pasteboardUnchanged: pasteboardOK, frontmostElapsed: frontmostElapsed)
                 previouslyFrontmost = previouslyFrontmost || frontmost
                 switch decision {
                 case .wait:
                     do { try await Task.sleep(nanoseconds: 20_000_000) } catch { return }
                 case .send:
                     guard !Task.isCancelled else { return }
+                    if let expectedChangeCount, NSPasteboard.general.changeCount != expectedChangeCount {
+                        self?.task = nil; completion(.copiedOnly("剪贴板内容已变化 · 已取消自动粘贴")); return
+                    }
                     guard let events = ClipboardPasteKeys.events() else {
                         self?.task = nil; completion(.copiedOnly("当前无法自动粘贴 · 内容已复制，可按 ⌘V 粘贴")); return
                     }

@@ -34,6 +34,14 @@ import Foundation
         ], imageSize: CGSize(width: 100, height: 100))
         check(clipped.blocks.count == 1 && clipped.blocks[0].rect == CGRect(x: 0, y: 95, width: 100, height: 5),
               "OCR boxes are clipped to the screenshot and empty text is excluded")
+        // Verify lines that previously formed a non-transitive cycle sort deterministically without crashing.
+        let cyclic = [
+            OCRLine(text: "A", rect: CGRect(x: 300, y: 100, width: 60, height: 40)),
+            OCRLine(text: "B", rect: CGRect(x: 100, y: 110, width: 60, height: 40)),
+            OCRLine(text: "C", rect: CGRect(x: 50, y: 120, width: 60, height: 40))
+        ]
+        let cyclicDoc = TextLayout.document(lines: cyclic, imageSize: CGSize(width: 500, height: 300))
+        check(cyclicDoc.blocks.count == 3, "strict weak ordering handles overlapping multi-column vertical offsets cleanly")
         if failures > 0 { exit(1) }
     }
 }

@@ -93,7 +93,7 @@ import AppKit
             _ = window.performKeyEquivalent(with: copy); await history.flush()
             check(board.data(forType: .png) == png, "large image copying preserves original pixels")
         }
-        await select(history.entries.first { $0.text == samples[0].1 }!.id)
+        await select(history.entries.first { !$0.text.isEmpty && samples[0].1.hasPrefix($0.text) }!.id)
         for size in [NSSize(width: 600, height: 400), NSSize(width: 700, height: 480), initialSize] {
             window.setContentSize(size); layout()
             check(window.frame.size == size && root.bounds.size == size,

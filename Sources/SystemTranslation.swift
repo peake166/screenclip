@@ -80,32 +80,52 @@ final class SystemTranslation {
             if let group = groups.firstIndex(where: { $0.source == source }) { groups[group].indices.append(index) }
             else { groups.append((source, [index])) }
         }
+        let fallbackSource = groups.max(by: { $0.indices.count < $1.indices.count })?.source
         for group in groups {
             try Task.checkCancellation()
             guard currentID == id else { throw CancellationError() }
             let input = group.indices.map { texts[$0] }
+            var effectiveSource = group.source
             var needsPreparation = true
             var translated: [String]?
-            if let source = group.source {
+            if let source = effectiveSource {
                 let language = Locale.Language(identifier: source)
-                let status = await LanguageAvailability().status(from: language, to: Locale.Language(identifier: target.rawValue))
+                var status = await LanguageAvailability().status(from: language, to: Locale.Language(identifier: target.rawValue))
                 try Task.checkCancellation()
                 guard currentID == id else { throw CancellationError() }
-                guard status != .unsupported else { throw SystemTranslationProblem.unsupported }
-                needsPreparation = status != .installed
-                if #available(macOS 26.0, *), status == .installed {
-                    let session = TranslationSession(installedSource: language, target: Locale.Language(identifier: target.rawValue))
-                    directCancel = { session.cancel() }
-                    logger.notice("Using installed-language batch; blocks: \(input.count); source: \(source, privacy: .public)")
-                    let requests = input.enumerated().map { TranslationSession.Request(sourceText: $0.element, clientIdentifier: String($0.offset)) }
-                    let responses = try await session.translations(from: requests)
-                    translated = try TranslationBatchMapping.ordered(responses.map { ($0.clientIdentifier, $0.targetText) }, count: input.count)
-                    directCancel = nil
+                if status == .unsupported {
+                    if let fallback = fallbackSource, fallback != source {
+                        let fallbackLang = Locale.Language(identifier: fallback)
+                        let fallbackStatus = await LanguageAvailability().status(from: fallbackLang, to: Locale.Language(identifier: target.rawValue))
+                        if fallbackStatus != .unsupported {
+                            effectiveSource = fallback
+                            status = fallbackStatus
+                        } else {
+                            effectiveSource = nil
+                        }
+                    } else if groups.count > 1 {
+                        effectiveSource = nil
+                    } else {
+                        throw SystemTranslationProblem.unsupported
+                    }
+                }
+                if let resolvedSource = effectiveSource {
+                    needsPreparation = status != .installed
+                    if #available(macOS 26.0, *), status == .installed {
+                        let resolvedLanguage = Locale.Language(identifier: resolvedSource)
+                        let session = TranslationSession(installedSource: resolvedLanguage, target: Locale.Language(identifier: target.rawValue))
+                        directCancel = { session.cancel() }
+                        logger.notice("Using installed-language batch; blocks: \(input.count); source: \(resolvedSource, privacy: .public)")
+                        let requests = input.enumerated().map { TranslationSession.Request(sourceText: $0.element, clientIdentifier: String($0.offset)) }
+                        let responses = try await session.translations(from: requests)
+                        translated = try TranslationBatchMapping.ordered(responses.map { ($0.clientIdentifier, $0.targetText) }, count: input.count)
+                        directCancel = nil
+                    }
                 }
             }
             if translated == nil {
                 setPreparing(needsPreparation, id: id)
-                translated = try await performUI(input, group.source, target, needsPreparation) { [weak self] in
+                translated = try await performUI(input, effectiveSource, target, needsPreparation) { [weak self] in
                     self?.setPreparing(false, id: id)
                 }
             }

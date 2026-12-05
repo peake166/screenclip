@@ -21,6 +21,9 @@ import Foundation
         let plans = SystemTranslationLanguage.plans(["Open settings", "Translation remains in the selected area.", "123", "这是一段中文，请复制文字。"], target: .chinese)
         check(plans == [.translate("en"), .translate("en"), .unchanged, .unchanged],
               "ambiguous short headings use the screenshot language while numbers and Chinese remain unchanged")
+        let uiTokens = SystemTranslationLanguage.plans(["Redo", "nil", "Tags", "Menu", "Please review the updated screenshot layout carefully."], target: .chinese)
+        check(uiTokens == [.translate("en"), .translate("en"), .translate("en"), .translate("en"), .translate("en")],
+              "short Latin UI tokens inherit the screenshot dominant language instead of misclassifying into rare languages")
         if failures > 0 { exit(1) }
     }
 }

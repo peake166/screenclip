@@ -31,8 +31,19 @@ import Carbon
               "the fixture registers a separate permanent action")
         defer { shortcuts.unregister(900) }
 
+        // Default SelectionController must fail cleanly and release Escape when no displays exist.
+        let emptyDisplays = SelectionController(screens: { [] })
+        var missingDisplayReported = false
+        emptyDisplays.begin(scrolling: false) { result in
+            if case .failure = result { missingDisplayReported = true }
+        }
+        check(missingDisplayReported, "empty displays fail cleanly instead of deadlocking selection")
+        check(shortcuts.register(id: 902, key: UInt32(kVK_Escape), modifiers: 0, action: {}),
+              "empty display failure releases the temporary Escape shortcut")
+        shortcuts.unregister(902)
+
         // No display windows or screen contents are needed to exercise focus-independent cancellation.
-        let selection = SelectionController(screens: { [] })
+        let selection = SelectionController(screens: { [] }, failOnEmptyScreens: false)
         for scrolling in [false, true, false] {
             var completions = 0
             var returnedRegion = false

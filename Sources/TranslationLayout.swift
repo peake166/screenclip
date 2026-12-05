@@ -23,16 +23,34 @@ struct OCRDocument: Equatable {
 enum TextLayout {
     static func document(lines: [OCRLine], imageSize: CGSize) -> OCRDocument {
         let bounds = CGRect(origin: .zero, size: imageSize)
-        let valid = lines.compactMap { line -> OCRLine? in
+        let ySorted = lines.compactMap { line -> OCRLine? in
             let text = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
             let rect = line.rect.intersection(bounds)
             guard !text.isEmpty, !rect.isNull, rect.width > 0, rect.height > 0 else { return nil }
             return OCRLine(text: text, rect: rect)
         }.sorted {
-            if abs($0.rect.minY - $1.rect.minY) < min($0.rect.height, $1.rect.height) * 0.35 {
-                return $0.rect.minX < $1.rect.minX
+            if $0.rect.minY != $1.rect.minY { return $0.rect.minY < $1.rect.minY }
+            return $0.rect.minX < $1.rect.minX
+        }
+        // Group strictly y-sorted lines into visual rows before sorting each row by minX
+        // so sorting always satisfies strict weak ordering.
+        var visualRows: [[OCRLine]] = []
+        for line in ySorted {
+            if var lastRow = visualRows.last, let anchor = lastRow.first {
+                let minHeight = lastRow.map(\.rect.height).min() ?? anchor.rect.height
+                if abs(line.rect.minY - anchor.rect.minY) < min(line.rect.height, minHeight) * 0.35 {
+                    lastRow.append(line)
+                    visualRows[visualRows.count - 1] = lastRow
+                    continue
+                }
             }
-            return $0.rect.minY < $1.rect.minY
+            visualRows.append([line])
+        }
+        let valid = visualRows.flatMap { row in
+            row.sorted {
+                if $0.rect.minX != $1.rect.minX { return $0.rect.minX < $1.rect.minX }
+                return $0.rect.minY < $1.rect.minY
+            }
         }
         var paragraphs: [[OCRLine]] = []
         for line in valid {

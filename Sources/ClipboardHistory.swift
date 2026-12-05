@@ -5,7 +5,7 @@ import OSLog
 enum ClipboardPrimaryAction: String, Codable { case paste, copy }
 
 struct ClipboardHistorySettings: Codable, Equatable {
-    var schemaVersion = 2
+    var schemaVersion = 3
     var isRecording = false
     var retentionDays = 30
     var maximumCount = 5000
@@ -15,7 +15,9 @@ struct ClipboardHistorySettings: Codable, Equatable {
     var excludedApplications: [String: String] = [
         "com.1password.1password": "1Password", "com.agilebits.onepassword7": "1Password",
         "com.bitwarden.desktop": "Bitwarden", "org.keepassxc.keepassxc": "KeePassXC",
-        "com.apple.keychainaccess": "钥匙串访问"
+        "com.apple.keychainaccess": "钥匙串访问",
+        "com.apple.Passwords": "密码",
+        "com.apple.systempreferences": "系统设置"
     ]
     init() {}
     private enum CodingKeys: String, CodingKey {
@@ -35,6 +37,15 @@ struct ClipboardHistorySettings: Codable, Equatable {
             if retentionDays == 7 { retentionDays = 30 }
             if maximumCount == 200 { maximumCount = 5000 }
         }
+        if oldVersion < 3 {
+            if excludedApplications["com.apple.Passwords"] == nil {
+                excludedApplications["com.apple.Passwords"] = "密码"
+            }
+            if excludedApplications["com.apple.systempreferences"] == nil {
+                excludedApplications["com.apple.systempreferences"] = "系统设置"
+            }
+        }
+        schemaVersion = 3
     }
 }
 
@@ -57,9 +68,21 @@ final class ClipboardHistory {
     private var lastPrune = Date()
     private var store: ClipboardHistoryStore?
     private(set) var entries: [ClipboardHistoryEntry] = []
+    private(set) var tagColors: [String: ClipboardTagColor] = [:]
     private(set) var settings = ClipboardHistorySettings()
-    private(set) var errorMessage: String?
+    private var persistentErrorMessage: String?
+    private var transientErrorMessage: String?
+    var errorMessage: String? { transientErrorMessage ?? persistentErrorMessage }
     private(set) var pendingOperations = 0
+    private(set) var lastCopiedChangeCount: Int?
+    private(set) var needsKeychainAuthorization = false
+    private var unlockingStore = false
+    private var clearingUnavailableStore = false
+    private var workspaceObserver: NSObjectProtocol?
+    private var lastObservedBundleID = ""
+    private var lastExcludedDeactivatedAt: Date?
+    private var suppressedSourceBundleID: String?
+    private var suppressedChangeCount: Int?
     var onChange: (() -> Void)?
 
     init(board: NSPasteboard = .general, defaults: UserDefaults = .standard, directory: URL? = nil,
@@ -74,19 +97,56 @@ final class ClipboardHistory {
         self.directory = directory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("com.local.screenclip/ClipboardHistory", isDirectory: true)
         do {
-            let store = try ClipboardHistoryStore(directory: self.directory, encryptionKey: encryptionKey)
+            let store = try ClipboardHistoryStore(directory: self.directory, encryptionKey: encryptionKey, allowKeychainInteraction: false)
             self.store = store; configure(store, settings: settings)
             entries = store.matching("")
+            tagColors = store.tagColors
             Logger(subsystem: "com.local.screenclip", category: "Clipboard").notice("Encrypted history ready")
             // The initial data is immediately searchable; expiry and writes run off the UI thread.
-            enqueue { try $0.prune() }
+            enqueue(clearsPersistentError: false) { try $0.prune() }
+        } catch ClipboardHistoryFailure.needsAuthorization {
+            needsKeychainAuthorization = true
+            persistentErrorMessage = ClipboardHistoryFailure.needsAuthorization.localizedDescription
+            Logger(subsystem: "com.local.screenclip", category: "Clipboard").notice("Encrypted history deferred pending Keychain authorization")
         } catch {
-            errorMessage = error.localizedDescription; settings.isRecording = false
+            persistentErrorMessage = error.localizedDescription; settings.isRecording = false
             Logger(subsystem: "com.local.screenclip", category: "Clipboard").error("Encrypted history unavailable; error code: \((error as NSError).code)")
         }
+        lastObservedBundleID = source().id
+        workspaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] notification in
+            let nextID = (notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier ?? ""
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if self.isExcludedApplication(self.lastObservedBundleID) && self.lastObservedBundleID != nextID {
+                    self.lastExcludedDeactivatedAt = Date()
+                }
+                self.lastObservedBundleID = nextID
+            }
+        }
+    }
+    deinit {
+        if let workspaceObserver { NSWorkspace.shared.notificationCenter.removeObserver(workspaceObserver) }
+    }
+    var allTags: [ClipboardTagSummary] { ClipboardHistoryStore.summarizeTags(entries: entries, colors: tagColors) }
+    func tagColor(for name: String) -> ClipboardTagColor {
+        tagColors[name]
+            ?? tagColors.first(where: { $0.key.caseInsensitiveCompare(name) == .orderedSame })?.value
+            ?? ClipboardTagColor.suggested(for: name)
+    }
+    func isExcludedApplication(_ bundleID: String) -> Bool {
+        guard !bundleID.isEmpty else { return false }
+        return settings.excludedApplications.keys.contains(where: { $0.caseInsensitiveCompare(bundleID) == .orderedSame })
+    }
+    /// Associates the current pasteboard write (e.g., screenshot or OCR text) with the captured source app.
+    func noteInternalPasteboardWrite(sourceApplicationID: String?) {
+        guard let sourceApplicationID, !sourceApplicationID.isEmpty else { return }
+        suppressedSourceBundleID = sourceApplicationID
+        suppressedChangeCount = board.changeCount
     }
     func matching(_ query: String) -> [ClipboardHistoryEntry] {
-        entries.filter { query.isEmpty || $0.text.localizedStandardContains(query) || $0.applicationName.localizedStandardContains(query) }
+        entries.filter { $0.matches(query) }
     }
     func start() {
         guard timer == nil else { return }
@@ -98,19 +158,57 @@ final class ClipboardHistory {
     func stop() { timer?.invalidate(); timer = nil }
     func poll() {
         if Date().timeIntervalSince(lastPrune) >= 60 {
-            lastPrune = Date(); enqueue { try $0.prune() }
+            lastPrune = Date(); enqueue(clearsPersistentError: false) { try $0.prune() }
         }
         guard board.changeCount != changeCount else { return }
         changeCount = board.changeCount
         guard settings.isRecording, store != nil else { return }
+        if let suppressedCount = suppressedChangeCount, suppressedCount == changeCount {
+            let sourceID = suppressedSourceBundleID ?? ""
+            suppressedChangeCount = nil; suppressedSourceBundleID = nil
+            if isExcludedApplication(sourceID) { return }
+        }
         let app = source()
-        guard !settings.excludedApplications.keys.contains(where: { $0.caseInsensitiveCompare(app.id) == .orderedSame }),
-              let snapshot = ClipboardCapture.read(board) else { return }
+        if isExcludedApplication(app.id) { return }
+        if let leftAt = lastExcludedDeactivatedAt, Date().timeIntervalSince(leftAt) < 1.0 {
+            return
+        }
+        guard let snapshot = ClipboardCapture.read(board) else { return }
         enqueue { _ = try $0.insert(snapshot, applicationName: app.name, applicationID: app.id) }
+    }
+    /// Called lazily after NSApplication.run() when the user explicitly opens Clipboard History.
+    func unlockWithInteractionIfNeeded() {
+        guard store == nil, needsKeychainAuthorization, !unlockingStore else { return }
+        unlockingStore = true
+        let directory = self.directory, key = encryptionKey, currentSettings = self.settings
+        worker.async { [weak self] in
+            let result = Result { () -> (ClipboardHistoryStore, [ClipboardHistoryEntry], [String: ClipboardTagColor]) in
+                let opened = try ClipboardHistoryStore(directory: directory, encryptionKey: key, allowKeychainInteraction: true)
+                return (opened, opened.matching(""), opened.tagColors)
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.unlockingStore = false
+                switch result {
+                case .success(let (opened, loadedEntries, loadedColors)):
+                    self.store = opened
+                    self.configure(opened, settings: currentSettings)
+                    self.entries = loadedEntries
+                    self.tagColors = loadedColors
+                    self.needsKeychainAuthorization = false
+                    self.persistentErrorMessage = nil
+                    self.transientErrorMessage = nil
+                    self.enqueue(clearsPersistentError: false) { try $0.prune() }
+                case .failure(let error):
+                    self.persistentErrorMessage = error.localizedDescription
+                }
+                self.onChange?()
+            }
+        }
     }
     func updateSettings(_ value: ClipboardHistorySettings) {
         let wasRecording = settings.isRecording
-        settings = value; settings.schemaVersion = 2
+        settings = value; settings.schemaVersion = 3
         settings.retentionDays = max(1, min(90, settings.retentionDays))
         settings.maximumCount = max(1, min(10_000, settings.maximumCount))
         settings.maximumBytes = max(64 * 1024 * 1024, min(2 * 1024 * 1024 * 1024, settings.maximumBytes))
@@ -137,13 +235,15 @@ final class ClipboardHistory {
                         output = ClipboardSnapshot(items: [[.init(type: NSPasteboard.PasteboardType.string.rawValue, data: Data(snapshot.text.utf8))]])
                     } else { output = snapshot }
                     guard ClipboardCapture.write(output, to: self.board) else {
-                        self.errorMessage = "复制失败，请重新复制原内容。"; self.onChange?(); completion(false); return
+                        self.transientErrorMessage = "复制失败，请重新复制原内容。"; self.onChange?(); completion(false); return
                     }
                     self.changeCount = self.board.changeCount
-                    self.enqueue { _ = try $0.insert(snapshot, applicationName: "", applicationID: "") }
+                    self.lastCopiedChangeCount = self.changeCount
+                    self.transientErrorMessage = nil
+                    self.enqueue(clearsPersistentError: false) { try $0.touch(id) }
                     completion(true)
                 case .failure:
-                    self.errorMessage = "这条历史未能复制，请重试或重新复制原内容。"; self.onChange?(); completion(false)
+                    self.transientErrorMessage = "这条历史未能复制，请重试或重新复制原内容。"; self.onChange?(); completion(false)
                 }
             }
         }
@@ -172,10 +272,23 @@ final class ClipboardHistory {
         }
     }
     func setPinned(_ id: UUID, _ value: Bool) { enqueue { try $0.setPinned(id, value) } }
+    func movePinned(_ id: UUID, delta: Int, within visiblePinnedIDs: [UUID]? = nil) { enqueue { try $0.movePinned(id, delta: delta, within: visiblePinnedIDs) } }
+    func movePinnedToTop(_ id: UUID) { enqueue { try $0.movePinnedToTop(id) } }
+    func reorderPinned(_ draggedID: UUID, before targetID: UUID) { enqueue { try $0.reorderPinned(draggedID, before: targetID) } }
+    func reorderPinned(_ draggedID: UUID, after targetID: UUID) { enqueue { try $0.reorderPinned(draggedID, after: targetID) } }
+    func setNote(_ note: String?, for id: UUID) { enqueue { try $0.setNote(note, for: id) } }
+    func addTag(_ name: String, color: ClipboardTagColor? = nil, to id: UUID) { enqueue { try $0.addTag(name, color: color, to: id, autoPin: true) } }
+    func removeTag(_ name: String, from id: UUID) { enqueue { try $0.removeTag(name, from: id) } }
+    func setTagColor(_ color: ClipboardTagColor, for name: String) { enqueue { try $0.setTagColor(color, for: name) } }
+    func renameTag(from oldName: String, to newName: String) { enqueue { try $0.renameTag(from: oldName, to: newName) } }
+    func deleteTag(_ name: String) { enqueue { try $0.deleteTag(name) } }
     func remove(_ id: UUID) { enqueue { try $0.remove(id) } }
     func clear(includingPinned: Bool = false) {
         guard store != nil else {
-            guard includingPinned else { errorMessage = "历史无法载入，未删除任何记录。"; onChange?(); return }
+            guard includingPinned else { transientErrorMessage = "历史无法载入，未删除任何记录。"; onChange?(); return }
+            guard !clearingUnavailableStore else { return }
+            clearingUnavailableStore = true
+            pendingOperations += 1
             let directory = self.directory, key = encryptionKey
             worker.async { [weak self] in
                 let result = Result { () -> ClipboardHistoryStore in
@@ -189,11 +302,14 @@ final class ClipboardHistory {
                 }
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
+                    self.clearingUnavailableStore = false
+                    self.pendingOperations = max(0, self.pendingOperations - 1)
                     switch result {
-                    case .success(let store): self.store = store; self.entries = []; self.errorMessage = nil
+                    case .success(let store): self.store = store; self.entries = []; self.tagColors = [:]
+                        self.persistentErrorMessage = nil; self.transientErrorMessage = nil
                         let configuration = self.settings
                         self.enqueue { self.configure($0, settings: configuration) }
-                    case .failure(let error): self.errorMessage = error.localizedDescription
+                    case .failure(let error): self.persistentErrorMessage = error.localizedDescription
                     }
                     self.onChange?()
                 }
@@ -215,17 +331,28 @@ final class ClipboardHistory {
         store.maximumCount = max(1, min(10_000, settings.maximumCount))
         store.maximumBytes = settings.maximumBytes; store.retentionDays = max(1, min(90, settings.retentionDays))
     }
-    private func enqueue(_ operation: @escaping (ClipboardHistoryStore) throws -> Void) {
+    private func enqueue(clearsPersistentError: Bool = true, _ operation: @escaping (ClipboardHistoryStore) throws -> Void) {
         guard let store else { onChange?(); return }
         pendingOperations += 1
         worker.async { [weak self] in
-            let result = Result { try operation(store); return store.matching("") }
+            let result = Result { () -> ([ClipboardHistoryEntry], [String: ClipboardTagColor]) in
+                try operation(store)
+                return (store.matching(""), store.tagColors)
+            }
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.pendingOperations -= 1
                 switch result {
-                case .success(let entries): self.entries = entries; self.errorMessage = nil
-                case .failure(let error): self.errorMessage = error.localizedDescription
+                case .success(let (entries, colors)):
+                    self.entries = entries; self.tagColors = colors
+                    self.transientErrorMessage = nil
+                    if clearsPersistentError { self.persistentErrorMessage = nil }
+                case .failure(let error):
+                    if let failure = error as? ClipboardHistoryFailure, failure == .full || failure == .encryption {
+                        self.persistentErrorMessage = error.localizedDescription
+                    } else {
+                        self.transientErrorMessage = error.localizedDescription
+                    }
                 }
                 self.onChange?()
             }

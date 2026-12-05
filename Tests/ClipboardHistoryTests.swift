@@ -55,7 +55,9 @@ import AppKit
             "maximumCount": 200, "excludedApplications": ["test.private": "Private App"]])
         let upgraded = try JSONDecoder().decode(ClipboardHistorySettings.self, from: legacySettings)
         check(upgraded.retentionDays == 30 && upgraded.maximumCount == 5000 && upgraded.primaryAction == .paste
-            && !upgraded.isRecording && upgraded.excludedApplications["test.private"] == "Private App",
+            && !upgraded.isRecording && upgraded.excludedApplications["test.private"] == "Private App"
+            && upgraded.excludedApplications["com.apple.Passwords"] != nil
+            && upgraded.excludedApplications["com.apple.systempreferences"] != nil,
             "legacy defaults upgrade without enabling recording or losing app exclusions")
         var custom = upgraded; custom.retentionDays = 7; custom.maximumCount = 1000; custom.primaryAction = .copy; custom.pasteAsPlainText = true
         let restored = try JSONDecoder().decode(ClipboardHistorySettings.self, from: JSONEncoder().encode(custom))

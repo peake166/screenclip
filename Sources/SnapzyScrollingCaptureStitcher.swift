@@ -19,6 +19,7 @@ enum ScrollingCaptureStitchOutcome {
   case initialized
   case appended(deltaY: Int)
   case ignoredNoMovement
+  case ignoredReversed
   case ignoredAlignmentFailed
   case reachedHeightLimit
 }
@@ -401,14 +402,6 @@ final class ScrollingCaptureStitcher {
     let inferredTrailingStaticWidth = trailingStaticWidth == 0
       ? detectStaticSideBandWidth(previous: lastRaster, current: raster, fromLeading: false)
       : trailingStaticWidth
-    let visionAlignmentEstimate = estimateVisionAlignment(
-      previous: lastRaster,
-      current: raster,
-      headerHeight: inferredHeaderHeight,
-      footerHeight: inferredFooterHeight,
-      leadingStaticWidth: inferredLeadingStaticWidth,
-      trailingStaticWidth: inferredTrailingStaticWidth
-    )
     let frameDifference = contentDifference(
       previous: lastRaster,
       current: raster,
@@ -417,6 +410,32 @@ final class ScrollingCaptureStitcher {
       leadingStaticWidth: inferredLeadingStaticWidth,
       trailingStaticWidth: inferredTrailingStaticWidth
     )
+    if frameDifference < 1.2 {
+      return currentUpdate(
+        outcome: .ignoredNoMovement,
+        includeMergedImage: renderMergedImage,
+        likelyReachedBoundary: true,
+        alignmentDebug: ScrollingCaptureAlignmentDebugInfo(
+          path: .noMovement,
+          usedVisionEstimate: false,
+          confidence: 1,
+          pixelScore: nil,
+          totalScore: nil,
+          appendDeltaY: nil,
+          visionAgreementCount: 0
+        )
+      )
+    }
+    let rawVisionEstimate = estimateVisionAlignment(
+      previous: lastRaster,
+      current: raster,
+      headerHeight: inferredHeaderHeight,
+      footerHeight: inferredFooterHeight,
+      leadingStaticWidth: inferredLeadingStaticWidth,
+      trailingStaticWidth: inferredTrailingStaticWidth
+    )
+    let isReversedVision = (rawVisionEstimate?.deltaY ?? 0) < 0
+    let visionAlignmentEstimate: VisionAlignmentEstimate? = isReversedVision ? nil : rawVisionEstimate
     let fastGuidedMatch = bestMatch(
       previous: lastRaster,
       current: raster,
@@ -428,6 +447,22 @@ final class ScrollingCaptureStitcher {
       visionAlignmentEstimate: nil,
       searchMode: .guided
     )
+    if isReversedVision && fastGuidedMatch == nil {
+      return currentUpdate(
+        outcome: .ignoredReversed,
+        includeMergedImage: renderMergedImage,
+        likelyReachedBoundary: false,
+        alignmentDebug: ScrollingCaptureAlignmentDebugInfo(
+          path: .noMovement,
+          usedVisionEstimate: true,
+          confidence: 0,
+          pixelScore: nil,
+          totalScore: nil,
+          appendDeltaY: rawVisionEstimate?.deltaY,
+          visionAgreementCount: rawVisionEstimate?.agreementCount ?? 0
+        )
+      )
+    }
     let strongVisionMovement = hasStrongVisionMovement(visionAlignmentEstimate)
 
     if
@@ -1546,8 +1581,10 @@ final class ScrollingCaptureStitcher {
     var bestCluster: [Int] = []
 
     for sample in sortedSamples {
-      let tolerance = max(6, sample / 10)
-      let cluster = sortedSamples.filter { abs($0 - sample) <= tolerance }
+      let tolerance = max(6, abs(sample) / 10)
+      let cluster = sortedSamples.filter {
+        (($0 >= 0) == (sample >= 0)) && abs($0 - sample) <= tolerance
+      }
       if cluster.count > bestCluster.count {
         bestCluster = cluster
       }
@@ -1616,11 +1653,13 @@ final class ScrollingCaptureStitcher {
     guard verticalShift >= 6 else { return nil }
     guard horizontalShift <= max(10, CGFloat(previousImage.width) * 0.03) else { return nil }
 
-    let deltaY = Int(round(verticalShift))
+    let magnitude = Int(round(verticalShift))
     let maxUsefulDelta = max(18, rowCount - max(72, Int(Double(rowCount) * 0.12)))
-    guard deltaY <= maxUsefulDelta else { return nil }
+    guard magnitude <= maxUsefulDelta else { return nil }
 
-    return deltaY
+    // Vision reports ty < 0 when content moves up (normal downward scroll),
+    // and ty > 0 when scrolling upward in reverse.
+    return transform.ty < 0 ? magnitude : -magnitude
   }
 
   private func detectStaticSideBandWidth(

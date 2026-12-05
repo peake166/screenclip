@@ -25,8 +25,11 @@ struct Raster {
         self.width = width; self.height = height; self.bytes = bytes
     }
 
+    static let maximumPixelCount: Int64 = 64_000_000
+
     init(_ image: CGImage) throws {
         let w = image.width, h = image.height
+        guard w > 0, h > 0, Int64(w) * Int64(h) <= Self.maximumPixelCount else { throw CaptureError.invalidImage }
         var pixels = [UInt8](repeating: 0, count: w * h * 4)
         let ok = pixels.withUnsafeMutableBytes { raw -> Bool in
             guard let context = CGContext(data: raw.baseAddress, width: w, height: h,
@@ -88,7 +91,9 @@ struct Raster {
 enum ImageClipboard {
     // Encode before clearing: an encoding error must leave the old clipboard intact.
     static func copy(_ image: Raster, to board: NSPasteboard = .general) throws {
-        let png = try image.png()
+        try copyPNGData(try image.png(), to: board)
+    }
+    static func copyPNGData(_ png: Data, to board: NSPasteboard = .general) throws {
         let item = NSPasteboardItem()
         item.setData(png, forType: .png)
         board.clearContents()

@@ -150,6 +150,23 @@ enum PinnedImageLayout {
             y: min(maxY, max(minY, origin.y))
         )
     }
+
+    static func clampPartiallyVisible(_ frame: CGRect, in visibleFrames: [CGRect]) -> CGRect {
+        guard !visibleFrames.isEmpty else { return frame }
+        let center = CGPoint(x: frame.midX, y: frame.midY)
+        let target = visibleFrames.max { lhs, rhs in
+            let li = frame.intersection(lhs)
+            let ri = frame.intersection(rhs)
+            let la = li.isNull ? 0 : li.width * li.height
+            let ra = ri.isNull ? 0 : ri.width * ri.height
+            if la != ra { return la < ra }
+            let ld = hypot(center.x - lhs.midX, center.y - lhs.midY)
+            let rd = hypot(center.x - rhs.midX, center.y - rhs.midY)
+            return ld > rd
+        } ?? visibleFrames[0]
+        let clampedOrigin = clampPartiallyVisible(origin: frame.origin, size: frame.size, visibleFrame: target)
+        return CGRect(origin: clampedOrigin, size: frame.size)
+    }
 }
 
 enum PinnedImageLoader {
@@ -181,13 +198,23 @@ enum PinnedImageLoader {
             for item in items {
                 guard let raw = item.string(forType: .fileURL),
                       let url = URL(string: raw),
-                      url.isFileURL else { continue }
-                if isImageURL(url), let raster = try? load(url: url) { return raster }
+                      url.isFileURL,
+                      isLocalRegularImageFile(url) else { continue }
+                if let raster = try? load(url: url) { return raster }
             }
         }
         if let png = board.data(forType: .png), let raster = try? load(data: png) { return raster }
         if let tiff = board.data(forType: .tiff), let raster = try? load(data: tiff) { return raster }
         throw PinnedImageError.noClipboardImage
+    }
+
+    static func isLocalRegularImageFile(_ url: URL) -> Bool {
+        guard url.isFileURL,
+              let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .volumeIsLocalKey, .contentTypeKey]),
+              values.isRegularFile == true,
+              values.volumeIsLocal != false else { return false }
+        if let type = values.contentType { return type.conforms(to: .image) }
+        return isImageURL(url)
     }
 
     static func isImageURL(_ url: URL) -> Bool {
@@ -231,8 +258,23 @@ enum PinnedImageLoader {
                     kCGImageSourceShouldCacheImmediately: true
                 ] as CFDictionary)
             }
-            guard let cgImage, cgImage.width > 0, cgImage.height > 0 else { throw PinnedImageError.invalidImage }
-            return try Raster(cgImage)
+            guard var resolved = cgImage, resolved.width > 0, resolved.height > 0 else { throw PinnedImageError.invalidImage }
+            let actualPixels = Int64(resolved.width) * Int64(resolved.height)
+            if actualPixels > Int64(maximumPixels) {
+                let ratio = sqrt(Double(maximumPixels) / Double(actualPixels))
+                let maxEdge = max(64, Int((Double(max(resolved.width, resolved.height)) * ratio).rounded(.down)))
+                guard let downsampled = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceThumbnailMaxPixelSize: maxEdge,
+                    kCGImageSourceShouldCacheImmediately: true
+                ] as CFDictionary),
+                      Int64(downsampled.width) * Int64(downsampled.height) <= Int64(maximumPixels) else {
+                    throw PinnedImageError.invalidImage
+                }
+                resolved = downsampled
+            }
+            return try Raster(resolved)
         }
     }
 }
@@ -376,7 +418,10 @@ private final class PinnedImageSurfaceView: NSView {
             && point.y <= Self.resizeHandleSize
     }
 
+    override var needsPanelToBecomeKey: Bool { true }
+
     override func mouseDown(with event: NSEvent) {
+        window?.makeKey()
         let point = convert(event.locationInWindow, from: nil)
         if !closeButton.isHidden, closeButton.frame.contains(point) { return }
         if event.clickCount == 2 {
@@ -403,10 +448,14 @@ private final class PinnedImageSurfaceView: NSView {
             return
         }
         guard let start = dragOriginMouse, let origin = dragOriginWindow, let window else { return }
-        window.setFrameOrigin(CGPoint(
+        let candidate = CGRect(
             x: (origin.x + current.x - start.x).rounded(),
-            y: (origin.y + current.y - start.y).rounded()
-        ))
+            y: (origin.y + current.y - start.y).rounded(),
+            width: window.frame.width,
+            height: window.frame.height
+        )
+        let clamped = PinnedImageLayout.clampPartiallyVisible(candidate, in: NSScreen.screens.map(\.visibleFrame))
+        window.setFrameOrigin(clamped.origin)
     }
 
     override func mouseUp(with event: NSEvent) {
@@ -519,6 +568,8 @@ final class PinnedImagePanel: NSPanel, NSWindowDelegate {
     var onToggleHideAllRequested: (() -> Void)?
     var onTranslateRequested: ((Raster) -> Void)?
     var onStatusMessage: ((String) -> Void)?
+    var onClipboardWrite: ((String?) -> Void)?
+    var sourceApplicationID: String?
     var siblingCountProvider: (() -> Int)?
 
     private let board: NSPasteboard
@@ -672,6 +723,7 @@ final class PinnedImagePanel: NSPanel, NSWindowDelegate {
         guard let raster else { return }
         do {
             try ImageClipboard.copy(raster, to: board)
+            onClipboardWrite?(sourceApplicationID)
             surface.showHUD("已复制图片")
         } catch {
             surface.showHUD("复制失败")
@@ -695,6 +747,7 @@ final class PinnedImagePanel: NSPanel, NSWindowDelegate {
                 }
                 board.clearContents()
                 if board.setString(text, forType: .string) {
+                    self.onClipboardWrite?(self.sourceApplicationID)
                     self.surface.showHUD("已复制文字", duration: 1.6)
                 } else {
                     self.surface.showHUD("复制文字失败", duration: 1.8)
@@ -726,7 +779,7 @@ final class PinnedImagePanel: NSPanel, NSWindowDelegate {
         guard savePanel.runModal() == .OK, let destination = savePanel.url else { return }
         do {
             try raster.png().write(to: destination, options: .atomic)
-            surface.showHUD("已保存")
+            if !isClosed { surface.showHUD("已保存") }
         } catch {
             onStatusMessage?("保存失败：\(error.localizedDescription)")
         }
@@ -810,11 +863,13 @@ final class PinnedImageManager {
     private let logger = Logger(subsystem: "com.local.screenclip", category: "PinnedImage")
     private let board: NSPasteboard
     private let recognize: (Raster) async throws -> String
+    private var screenObserver: NSObjectProtocol?
 
     var count: Int { panels.count }
     var onChange: (() -> Void)?
     var onTranslate: ((Raster) -> Void)?
     var onNotify: ((String) -> Void)?
+    var onClipboardWrite: ((String?) -> Void)?
 
     init(
         pasteboard: NSPasteboard = .general,
@@ -824,6 +879,26 @@ final class PinnedImageManager {
     ) {
         self.board = pasteboard
         self.recognize = recognize
+        screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.reclampPanelsToVisibleScreens() }
+        }
+    }
+
+    deinit {
+        if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
+    }
+
+    private func reclampPanelsToVisibleScreens() {
+        let frames = NSScreen.screens.map(\.visibleFrame)
+        guard !frames.isEmpty else { return }
+        for panel in panels where !panel.isClosed {
+            let clamped = PinnedImageLayout.clampPartiallyVisible(panel.frame, in: frames)
+            if clamped.origin != panel.frame.origin {
+                panel.setFrameOrigin(clamped.origin)
+            }
+        }
     }
 
     @discardableResult
@@ -831,6 +906,7 @@ final class PinnedImageManager {
         _ image: Raster,
         region: CaptureRegion? = nil,
         screen: NSScreen? = nil,
+        sourceApplicationID: String? = nil,
         present: Bool = true
     ) throws -> PinnedImagePanel {
         guard let targetScreen = region?.screen ?? screen ?? NSScreen.main ?? NSScreen.screens.first else {
@@ -870,8 +946,10 @@ final class PinnedImageManager {
         panel.onCloseRequested = { [weak self] target in self?.close(target) }
         panel.onCloseAllRequested = { [weak self] in self?.closeAll() }
         panel.onToggleHideAllRequested = { [weak self] in self?.toggleHideAll() }
+        panel.sourceApplicationID = sourceApplicationID
         panel.onTranslateRequested = { [weak self] raster in self?.onTranslate?(raster) }
         panel.onStatusMessage = { [weak self] message in self?.onNotify?(message) }
+        panel.onClipboardWrite = { [weak self] sourceID in self?.onClipboardWrite?(sourceID) }
 
         if areHidden {
             areHidden = false

@@ -292,7 +292,7 @@ final class PillActionButton: NSButton {
         case iconCircle
     }
 
-    var pillStyle: Style { didSet { needsDisplay = true } }
+    var pillStyle: Style { didSet { invalidateIntrinsicContentSize(); needsDisplay = true } }
     var symbolName: String? { didSet { invalidateIntrinsicContentSize(); needsDisplay = true } }
     var horizontalPadding: CGFloat = 11 { didSet { invalidateIntrinsicContentSize(); needsDisplay = true } }
     var fixedHeight: CGFloat = 28 { didSet { invalidateIntrinsicContentSize(); needsDisplay = true } }
@@ -300,7 +300,12 @@ final class PillActionButton: NSButton {
     var isToggledOn: Bool = false { didSet { needsDisplay = true } }
     override var title: String { didSet { invalidateIntrinsicContentSize(); needsDisplay = true } }
     override var state: NSControl.StateValue { didSet { needsDisplay = true } }
-    override var isEnabled: Bool { didSet { needsDisplay = true } }
+    override var isEnabled: Bool {
+        didSet {
+            if !isEnabled { hovered = false }
+            needsDisplay = true
+        }
+    }
 
     private var hovered = false
     private var tracking: NSTrackingArea?
@@ -326,6 +331,9 @@ final class PillActionButton: NSButton {
         if case .iconCircle = pillStyle {
             return NSSize(width: fixedHeight, height: fixedHeight)
         }
+        if title.isEmpty && symbolName != nil {
+            return NSSize(width: fixedHeight, height: fixedHeight)
+        }
         let attrs: [NSAttributedString.Key: Any] = [.font: font ?? NSFont.systemFont(ofSize: 12, weight: .medium)]
         let textWidth = title.isEmpty ? 0 : ceil((title as NSString).size(withAttributes: attrs).width)
         let iconWidth: CGFloat = symbolName == nil ? 0 : 13
@@ -339,8 +347,13 @@ final class PillActionButton: NSButton {
         addTrackingArea(area); tracking = area
         super.updateTrackingAreas()
     }
-    override func mouseEntered(with event: NSEvent) { hovered = true; needsDisplay = true }
+    override func mouseEntered(with event: NSEvent) {
+        guard isEnabled else { return }
+        hovered = true; needsDisplay = true
+    }
     override func mouseExited(with event: NSEvent) { hovered = false; needsDisplay = true }
+    override func viewDidHide() { super.viewDidHide(); hovered = false }
+    override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); hovered = false }
     override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); needsDisplay = true }
 
     override func draw(_ dirtyRect: NSRect) {

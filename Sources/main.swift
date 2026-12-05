@@ -75,10 +75,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         add(menu, "退出截图助手", #selector(quit))
         item.menu = menu
         captureResult.onPin = { [weak self] image, region in
-            self?.pinImage(image, region: region)
+            self?.pinImage(image, region: region, sourceApplicationID: self?.priorApplication?.bundleIdentifier)
         }
         pinnedImages.onTranslate = { [weak self] image in self?.translateImage(image) }
         pinnedImages.onNotify = { [weak self] message in self?.showToast(message) }
+        pinnedImages.onClipboardWrite = { [weak self] sourceID in
+            self?.clipboardHistory.noteInternalPasteboardWrite(sourceApplicationID: sourceID)
+        }
         pinnedImages.onChange = { [weak self] in self?.refreshPinnedMenuItems() }
         refreshPinnedMenuItems()
         let shortcutsOK = configureShortcuts(preferences.bindings, rollback: false)
@@ -218,6 +221,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func performCapture(_ action: ShortcutAction) {
+        guard NSApp.modalWindow == nil else { return }
         logger.notice("Capture requested: \(action.rawValue, privacy: .public)")
         switch action {
         case .copy: captureSingle()
@@ -230,13 +234,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func showClipboard() {
+        guard NSApp.modalWindow == nil else { return }
         guard session == nil, !selecting else { showToast("请先结束当前截图"); return }
         clipboardPaster.cancel()
         captureResult.close()
         if clipboardWindow?.isVisible == true { clipboardWindow?.cancelOperation(nil); return }
         helpWindow?.stopRecording(); rememberTarget()
         clipboardTarget = priorApplication.map { ClipboardPasteTarget(application: $0) }
-        helpWindow?.orderOut(nil); translationWindow?.orderOut(nil); translationOverlay?.close()
+        helpWindow?.orderOut(nil); translationWindow?.cancelAndHide(); translationOverlay?.close()
         if clipboardWindow == nil {
             let window = ClipboardHistoryWindow(history: clipboardHistory)
             window.onAction = { [weak self] action in
@@ -245,7 +250,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if action == .copy {
                     target?.application.activate(options: []); self.showToast("已复制"); return
                 }
-                self.clipboardPaster.paste(to: target) { [weak self] outcome in
+                self.clipboardPaster.paste(to: target, expectedChangeCount: self.clipboardHistory.lastCopiedChangeCount) { [weak self] outcome in
                     switch outcome {
                     case .sent: break
                     case .copiedOnly(let message): self?.showToast(message)
@@ -262,8 +267,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self.showToast(error.localizedDescription)
                 }
             }
-            window.onDismiss = { [weak self] in
-                self?.clipboardPaster.cancel(); self?.clipboardTarget?.application.activate(options: [])
+            window.onDismiss = { [weak self] reactivateTarget in
+                self?.clipboardPaster.cancel()
+                if reactivateTarget { self?.clipboardTarget?.application.activate(options: []) }
                 self?.clipboardTarget = nil
             }
             clipboardWindow = window
@@ -309,12 +315,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true); window.makeKeyAndOrderFront(nil)
     }
 
-    private func translateImage(_ image: Raster) {
+    private func translateImage(_ image: Raster, sourceApplicationID: String? = nil) {
         if translationWindow == nil {
             let window = TranslationWindow(store: translationStore)
             window.onSettings = { [weak self] in self?.showTranslationSettings() }
             window.onRecapture = { [weak self] in self?.captureTranslate() }
             translationWindow = window
+        }
+        let sourceID = sourceApplicationID ?? priorApplication?.bundleIdentifier
+        translationWindow?.onClipboardWrite = { [weak self] in
+            self?.clipboardHistory.noteInternalPasteboardWrite(sourceApplicationID: sourceID)
         }
         translationWindow?.begin(image)
     }
@@ -324,6 +334,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let overlay = TranslationOverlayController(store: translationStore)
             overlay.onSettings = { [weak self] in self?.showTranslationSettings() }
             overlay.onRecapture = { [weak self] in self?.captureTranslate() }
+            overlay.onClipboardWrite = { [weak self] in
+                self?.clipboardHistory.noteInternalPasteboardWrite(sourceApplicationID: self?.priorApplication?.bundleIdentifier)
+            }
             overlay.onClose = { [weak self] in
                 self?.hotKeys.unregister(CaptureHotKeyID.translationCancel)
                 if NSWorkspace.shared.frontmostApplication?.processIdentifier == ProcessInfo.processInfo.processIdentifier {
@@ -333,7 +346,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             translationOverlay = overlay
         }
         translationOverlay?.begin(image, region: region)
-        let registered = hotKeys.register(id: CaptureHotKeyID.translationCancel, key: UInt32(kVK_Escape), modifiers: 0) { [weak self] in self?.translationOverlay?.close() }
+        let registered = hotKeys.register(id: CaptureHotKeyID.translationCancel, key: UInt32(kVK_Escape), modifiers: 0) { [weak self] in
+            guard let self else { return }
+            if NSApp.modalWindow != nil || self.translationSettingsWindow?.isVisible == true { return }
+            if self.translationOverlay?.isPresentingPopover == true {
+                self.translationOverlay?.dismissExpandedPopover()
+                return
+            }
+            self.translationOverlay?.close()
+        }
         if !registered { logger.error("Overlay Escape shortcut registration failed") }
     }
 
@@ -351,7 +372,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func ready() -> Bool {
-        guard !selecting else { return false }
+        guard NSApp.modalWindow == nil, !selecting else { return false }
         if let window = translationSettingsWindow, window.isVisible {
             window.makeKeyAndOrderFront(nil); showToast("请先保存或关闭翻译设置"); return false
         }
@@ -362,7 +383,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         helpWindow?.stopRecording()
         clipboardPaster.cancel(); clipboardWindow?.dismiss()
-        rememberTarget(); helpWindow?.orderOut(nil); translationWindow?.orderOut(nil)
+        rememberTarget(); helpWindow?.orderOut(nil); translationWindow?.cancelAndHide()
         translationOverlay?.close()
         captureResult.close()
         return true
@@ -413,6 +434,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             do {
                 guard let image = selected.image else { throw CaptureError.noImage }
                 try ImageClipboard.copy(image)
+                self.clipboardHistory.noteInternalPasteboardWrite(sourceApplicationID: self.priorApplication?.bundleIdentifier)
+                self.captureResult.onClipboardWrite = { [weak self] in
+                    self?.clipboardHistory.noteInternalPasteboardWrite(sourceApplicationID: self?.priorApplication?.bundleIdentifier)
+                }
                 self.captureResult.show(image, region: selected.region, message: "已复制图片")
             } catch { self.showError(error.localizedDescription) }
         }
@@ -434,21 +459,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         selectRegion(scrolling: false, prompt: "框选截图区域，松开后贴到屏幕 · Esc 取消") { [weak self] selected in
             guard let self else { return }
             guard let image = selected.image else { self.showError(CaptureError.noImage.localizedDescription); return }
-            self.pinImage(image, region: selected.region)
+            self.pinImage(image, region: selected.region, sourceApplicationID: self.priorApplication?.bundleIdentifier)
         }
     }
 
     @objc func pinClipboardImage() {
+        guard NSApp.modalWindow == nil else { return }
         captureResult.close()
         clipboardPaster.cancel(); clipboardWindow?.dismiss()
+        let board = NSPasteboard.general
+        let sourceID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        // Direct PNG/TIFF item bytes decode inline; file URL lists offload disk I/O off the main thread.
+        let items = board.pasteboardItems ?? []
+        let hasDirectItemImage = items.contains { $0.data(forType: .png) != nil || $0.data(forType: .tiff) != nil }
+        let fileURLs = items.compactMap { $0.string(forType: .fileURL).flatMap(URL.init(string:)) }.filter(\.isFileURL)
+        if !hasDirectItemImage && !fileURLs.isEmpty {
+            let fallbackData = board.data(forType: .png) ?? board.data(forType: .tiff)
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let result = Result { () -> Raster in
+                    for url in fileURLs {
+                        if PinnedImageLoader.isLocalRegularImageFile(url),
+                           let raster = try? PinnedImageLoader.load(url: url) {
+                            return raster
+                        }
+                    }
+                    if let fallbackData, let raster = try? PinnedImageLoader.load(data: fallbackData) {
+                        return raster
+                    }
+                    throw PinnedImageError.noClipboardImage
+                }
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    switch result {
+                    case .success(let image): self.pinImage(image, region: nil, sourceApplicationID: sourceID)
+                    case .failure(let error): self.showToast(error.localizedDescription)
+                    }
+                }
+            }
+            return
+        }
         do {
-            _ = try pinnedImages.pinFromPasteboard(.general)
+            let image = try PinnedImageLoader.loadFromPasteboard(board)
+            pinImage(image, region: nil, sourceApplicationID: sourceID)
         } catch {
             showToast(error.localizedDescription)
         }
     }
 
     @objc func pinImageFromFile() {
+        guard NSApp.modalWindow == nil else { return }
         captureResult.close()
         clipboardPaster.cancel(); clipboardWindow?.dismiss()
         let panel = NSOpenPanel()
@@ -460,16 +519,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.allowedContentTypes = [.image]
         NSApp.activate(ignoringOtherApps: true)
         guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
-        var failed: [String] = []
-        for url in panel.urls {
-            do {
-                _ = try pinnedImages.pinFromURL(url)
-            } catch {
-                failed.append(url.lastPathComponent)
+        let urls = panel.urls
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var loaded: [Raster] = []
+            var failed: [String] = []
+            for url in urls {
+                do {
+                    loaded.append(try PinnedImageLoader.load(url: url))
+                } catch {
+                    failed.append(url.lastPathComponent)
+                }
             }
-        }
-        if !failed.isEmpty {
-            showToast("未能打开：\(failed.joined(separator: "、"))")
+            DispatchQueue.main.async {
+                guard let self else { return }
+                for image in loaded { self.pinImage(image, region: nil) }
+                if !failed.isEmpty {
+                    self.showToast("未能打开：\(failed.joined(separator: "、"))")
+                }
+            }
         }
     }
 
@@ -481,9 +548,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pinnedImages.closeAll()
     }
 
-    private func pinImage(_ image: Raster, region: CaptureRegion?) {
+    private func pinImage(_ image: Raster, region: CaptureRegion?, sourceApplicationID: String? = nil) {
         do {
-            _ = try pinnedImages.pin(image, region: region)
+            _ = try pinnedImages.pin(image, region: region, sourceApplicationID: sourceApplicationID)
         } catch {
             showError(error.localizedDescription)
         }
@@ -493,6 +560,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let session { Task { await session.finish() }; return }
         guard ready() else { return }
         let targetPID = priorApplication?.processIdentifier
+        let sourceBundleID = priorApplication?.bundleIdentifier
         selectRegion(scrolling: true) { [weak self] selected in
             guard let self else { return }
             let region = selected.region
@@ -508,8 +576,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     else { self.showError(message) }
                 }
             }
-            capture.onTranslate = { [weak self] image in self?.translateImage(image) }
+            capture.onClipboardWrite = { [weak self] in
+                self?.clipboardHistory.noteInternalPasteboardWrite(sourceApplicationID: sourceBundleID)
+            }
+            capture.onTranslate = { [weak self] image in self?.translateImage(image, sourceApplicationID: sourceBundleID) }
             capture.onCopied = { [weak self] image, message in
+                self?.captureResult.onClipboardWrite = { [weak self] in
+                    self?.clipboardHistory.noteInternalPasteboardWrite(sourceApplicationID: sourceBundleID)
+                }
                 self?.captureResult.show(image, region: region, message: message.components(separatedBy: " · ")[0])
             }
             Task { await capture.start() }
@@ -556,7 +630,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         captureResult.close()
         pinnedImages.closeAll()
         clipboardHistory.stop(); clipboardPaster.cancel()
-        Task { await clipboardHistory.flush(); NSApp.reply(toApplicationShouldTerminate: true) }
+        Task { @MainActor in
+            var replied = false
+            let replyOnce = {
+                guard !replied else { return }
+                replied = true
+                NSApp.reply(toApplicationShouldTerminate: true)
+            }
+            Task {
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                replyOnce()
+            }
+            await clipboardHistory.flush()
+            replyOnce()
+        }
         return .terminateLater
     }
     func applicationWillTerminate(_ notification: Notification) { clipboardHistory.stop() }

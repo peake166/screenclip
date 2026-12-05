@@ -52,6 +52,7 @@ actor OpenSourceScrollStitcher {
         case .initialized: decision = .started
         case .appended(let rows): decision = .appended(rows)
         case .ignoredNoMovement: decision = .unchanged
+        case .ignoredReversed: decision = .reversed
         case .ignoredAlignmentFailed: decision = .noOverlap
         case .reachedHeightLimit: decision = .limitReached
         }

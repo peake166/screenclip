@@ -4,6 +4,7 @@ import AppKit
 final class TranslationWindow: NSPanel, NSWindowDelegate {
     var onSettings: (() -> Void)?
     var onRecapture: (() -> Void)?
+    var onClipboardWrite: (() -> Void)?
     private let store: TranslationSettingsStore
     private let system = SystemTranslation()
     private let cloud = CloudTranslation()
@@ -137,8 +138,10 @@ final class TranslationWindow: NSPanel, NSWindowDelegate {
     private func copyValue(_ value: String, enabled: Bool, message: String) {
         guard !value.isEmpty, enabled else { return }
         board.clearContents()
-        if board.setString(value, forType: .string) { status.stringValue = message }
-        else { status.stringValue = "复制失败，请重试。" }
+        if board.setString(value, forType: .string) {
+            onClipboardWrite?()
+            status.stringValue = message
+        } else { status.stringValue = "复制失败，请重试。" }
     }
     @objc private func retryTranslation() {
         if workflow.original.isEmpty { onRecapture?(); return }
@@ -147,6 +150,7 @@ final class TranslationWindow: NSPanel, NSWindowDelegate {
         } else { workflow.retry() }
     }
     @objc private func openSettings() { onSettings?() }
+    func cancelAndHide() { system.cancel(); workflow.clear(); text.string = ""; orderOut(nil) }
     func windowWillClose(_ notification: Notification) { system.cancel(); workflow.clear(); text.string = "" }
     override func cancelOperation(_ sender: Any?) { close() }
 }

@@ -38,26 +38,42 @@ final class CloudTranslation {
         guard let deadline = formatter.date(from: value) else { return 3 }
         return min(60, max(0, deadline.timeIntervalSince(now)))
     }
+    private static let maximumResponseBytes = 2_000_000
     private let session: URLSession
     private let redirect = NoTranslationRedirect()
+    private let cooldownPrefix: String
     private let logger = Logger(subsystem: "com.local.screenclip", category: "CloudTranslation")
-    init(configuration: URLSessionConfiguration = .ephemeral) {
+    init(configuration: URLSessionConfiguration = .ephemeral, cooldownPrefix: String = "") {
         configuration.urlCache = nil; configuration.httpCookieStorage = nil; configuration.urlCredentialStorage = nil
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.timeoutIntervalForRequest = 45; configuration.timeoutIntervalForResource = 60
         configuration.waitsForConnectivity = false
+        self.cooldownPrefix = cooldownPrefix
         session = URLSession(configuration: configuration)
+    }
+    deinit {
+        session.invalidateAndCancel()
     }
     func translate(_ text: String, settings: TranslationSettings, key: String) async throws -> String {
         let request = try ChatTranslation.request(text: text, settings: settings, key: key)
-        let model = settings.model(for: settings.provider), scope = settings.provider.rawValue + ":" + settings.model(for: settings.provider)
+        let model = settings.model(for: settings.provider)
+        let scope = cooldownPrefix + settings.provider.rawValue + ":" + model
         do {
             try await TranslationCooldown.shared.wait(scope: scope)
             try Task.checkCancellation()
             let started = Date()
-            let (data, response) = try await session.data(for: request, delegate: redirect)
+            let (bytes, response) = try await session.bytes(for: request, delegate: redirect)
             try Task.checkCancellation()
             guard let response = response as? HTTPURLResponse else { throw TranslationFailure.network }
+            var data = Data()
+            if response.expectedContentLength > 0 && response.expectedContentLength <= Int64(Self.maximumResponseBytes) {
+                data.reserveCapacity(Int(response.expectedContentLength))
+            }
+            for try await byte in bytes {
+                if data.count >= Self.maximumResponseBytes { throw TranslationFailure.emptyResponse }
+                data.append(byte)
+            }
+            try Task.checkCancellation()
             let status = response.statusCode
             let code = settings.provider == .glm && !(200..<300).contains(status) ? Self.businessCode(data) : nil
             let accountProblem = code == "1113" || code == "1308" || status == 401 || status == 402

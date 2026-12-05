@@ -17,6 +17,15 @@ import AppKit
         check(decision(window: false) == .targetChanged, "a changed original window cannot receive an unexpected paste")
         check(decision(frontmost: false, previous: true) == .targetChanged, "switching apps during preparation cancels automatic paste")
         check(decision(secure: true) == .secureInput, "secure input falls back to copying without posting events")
+        check(ClipboardPastePolicy.decide(trusted: true, targetRunning: true, targetFrontmost: true, previouslyFrontmost: false,
+            windowMatches: true, modifiersReleased: true, secureInput: false, elapsed: 0.1, pasteboardUnchanged: false) == .targetChanged,
+              "an externally modified pasteboard cancels automatic paste before sending Command V")
+        check(ClipboardPastePolicy.decide(trusted: true, targetRunning: true, targetFrontmost: true, previouslyFrontmost: false,
+            windowMatches: false, modifiersReleased: true, secureInput: false, elapsed: 0.1, pasteboardUnchanged: true, frontmostElapsed: 0.1) == .wait,
+              "slow AX focus restoration gets a short grace window after reactivation")
+        check(ClipboardPastePolicy.decide(trusted: true, targetRunning: true, targetFrontmost: true, previouslyFrontmost: false,
+            windowMatches: false, modifiersReleased: true, secureInput: false, elapsed: 0.5, pasteboardUnchanged: true, frontmostElapsed: 0.5) == .targetChanged,
+              "a persistent window mismatch cancels automatic paste after the grace window")
         check(decision(frontmost: false, elapsed: 1.3) == .timedOut, "unavailable focus has a bounded wait instead of a late paste")
         if let events = ClipboardPasteKeys.events() {
             check(events.0.type == .keyDown && events.1.type == .keyUp, "native event factory creates exactly one complete keystroke")

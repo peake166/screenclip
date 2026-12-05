@@ -4,6 +4,8 @@ cd "${0:A:h}"
 mkdir -p .build
 xcrun swiftc -O -swift-version 5 -framework AppKit Sources/Appearance.swift Sources/Clipboard*.swift Tests/ClipboardHistoryWindowTests.swift -o .build/clipboard-window-tests
 .build/clipboard-window-tests
+xcrun swiftc -O -swift-version 5 -framework AppKit Sources/Appearance.swift Sources/Clipboard*.swift Tests/ClipboardTagsAndOrderTests.swift -o .build/clipboard-tags-order-tests
+.build/clipboard-tags-order-tests
 xcrun swiftc -O -swift-version 5 -framework AppKit Sources/Appearance.swift Sources/Clipboard*.swift Tests/ClipboardLongContentTests.swift -o .build/clipboard-long-content-tests
 .build/clipboard-long-content-tests
 xcrun swiftc -O -swift-version 5 -framework AppKit Sources/Appearance.swift Sources/Clipboard*.swift Tests/ClipboardPickerInteractionTests.swift -o .build/clipboard-picker-interaction-tests

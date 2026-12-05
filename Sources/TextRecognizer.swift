@@ -101,33 +101,35 @@ enum TextRecognizer {
         var lines: [OCRLine] = []
         let tileHeight = 1800, overlap = 180
         for coreTop in stride(from: 0, to: image.height, by: tileHeight) {
-            try Task.checkCancellation()
-            try cancellation?.check()
-            let coreBottom = min(coreTop + tileHeight, image.height)
-            let top = max(0, coreTop - overlap), bottom = min(image.height, coreBottom + overlap)
-            guard let tile = image.cropping(to: CGRect(x: 0, y: top, width: image.width, height: bottom - top)) else { continue }
-            let request = VNRecognizeTextRequest()
-            request.recognitionLevel = .accurate
-            request.usesLanguageCorrection = true
-            request.automaticallyDetectsLanguage = true
-            request.recognitionLanguages = languages
-            try cancellation?.install(request)
-            defer { cancellation?.clear() }
-            try VNImageRequestHandler(cgImage: normalizedDarkTile(tile)).perform([request])
-            try Task.checkCancellation()
-            try cancellation?.check()
-            for observation in request.results ?? [] {
-                guard let candidate = observation.topCandidates(1).first else { continue }
-                let text = candidate.string.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !text.isEmpty else { continue }
-                let box = observation.boundingBox
-                let lineTop = CGFloat(top) + (1 - box.maxY) * CGFloat(tile.height)
-                let lineBottom = CGFloat(top) + (1 - box.minY) * CGFloat(tile.height)
-                let center = (lineTop + lineBottom) / 2
-                // Only the central band owns a line. The overlaps give OCR context without duplicating content.
-                guard center >= CGFloat(coreTop), center < CGFloat(coreBottom) else { continue }
-                lines.append(OCRLine(text: text, rect: CGRect(x: box.minX * CGFloat(image.width), y: lineTop,
-                    width: box.width * CGFloat(image.width), height: lineBottom - lineTop)))
+            try autoreleasepool {
+                try Task.checkCancellation()
+                try cancellation?.check()
+                let coreBottom = min(coreTop + tileHeight, image.height)
+                let top = max(0, coreTop - overlap), bottom = min(image.height, coreBottom + overlap)
+                guard let tile = image.cropping(to: CGRect(x: 0, y: top, width: image.width, height: bottom - top)) else { return }
+                let request = VNRecognizeTextRequest()
+                request.recognitionLevel = .accurate
+                request.usesLanguageCorrection = true
+                request.automaticallyDetectsLanguage = true
+                request.recognitionLanguages = languages
+                try cancellation?.install(request)
+                defer { cancellation?.clear() }
+                try VNImageRequestHandler(cgImage: normalizedDarkTile(tile)).perform([request])
+                try Task.checkCancellation()
+                try cancellation?.check()
+                for observation in request.results ?? [] {
+                    guard let candidate = observation.topCandidates(1).first else { continue }
+                    let text = candidate.string.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !text.isEmpty else { continue }
+                    let box = observation.boundingBox
+                    let lineTop = CGFloat(top) + (1 - box.maxY) * CGFloat(tile.height)
+                    let lineBottom = CGFloat(top) + (1 - box.minY) * CGFloat(tile.height)
+                    let center = (lineTop + lineBottom) / 2
+                    // Only the central band owns a line. The overlaps give OCR context without duplicating content.
+                    guard center >= CGFloat(coreTop), center < CGFloat(coreBottom) else { continue }
+                    lines.append(OCRLine(text: text, rect: CGRect(x: box.minX * CGFloat(image.width), y: lineTop,
+                        width: box.width * CGFloat(image.width), height: lineBottom - lineTop)))
+                }
             }
         }
         guard !lines.isEmpty else { throw TranslationFailure.noText }

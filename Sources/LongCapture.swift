@@ -19,11 +19,13 @@ final class LongCapture {
     private var stopped = false
     private var finishing = false
     private var atLimit = false
+    private var canResumeCapture = true
     private var width = 0, height = 0, frameCount = 0
     private let logger = Logger(subsystem: "com.local.screenclip", category: "ScrollCapture")
     var onEnd: ((String?) -> Void)?
     var onTranslate: ((Raster) -> Void)?
     var onCopied: ((Raster, String) -> Void)?
+    var onClipboardWrite: (() -> Void)?
 
     init(region: CaptureRegion, finishShortcut: String? = "⌃⌥⌘5", targetApplicationPID: Int32? = nil) {
         self.region = region; self.targetApplicationPID = targetApplicationPID
@@ -45,6 +47,10 @@ final class LongCapture {
             try await startFrames(captureSource)
             let clock = ContinuousClock(), deadline = ContinuousClock.now.advanced(by: .seconds(3))
             while frameCount == 0, !stopped {
+                if receivedSequence > 0, let task = processing {
+                    await task.value
+                    if frameCount > 0 || stopped { break }
+                }
                 guard clock.now < deadline else { throw CaptureStreamError.noFrame }
                 try await Task.sleep(nanoseconds: 20_000_000)
             }
@@ -113,12 +119,13 @@ final class LongCapture {
             panel.message.stringValue = "这一段未接上，请向上滚回后慢慢向下"
             logger.notice("Scroll capture alignment failed; height: \(self.height); segments: \(self.frameCount); \(update.debug ?? "", privacy: .public)")
         case .sizeChanged:
+            canResumeCapture = false
             panel.message.stringValue = "截图区域发生变化，请结束后重新截图"
         case .limitReached:
             guard frameCount > 0 else {
                 close(); onEnd?("截图区域过大，请缩小框选范围。"); return
             }
-            atLimit = true; source?.stop()
+            atLimit = true; canResumeCapture = false; source?.stop()
             panel.message.stringValue = "已达到长图上限，请复制本段后继续截图"
         }
         if sessionState.isCaptureInterrupted {
@@ -157,13 +164,15 @@ final class LongCapture {
         }
         guard !stopped else { return }
         source?.stop()
-        if sessionState.hasUnmatchedContent {
+        if sessionState.hasUnmatchedContent && canResumeCapture && !atLimit {
             NSApp.activate(ignoringOtherApps: true)
             let alert = NSAlert()
             alert.messageText = "有一段内容尚未接上"
             alert.informativeText = "向上滚回已截位置后可继续，或只复制目前已接好的部分。"
             alert.addButton(withTitle: "继续截图"); alert.addButton(withTitle: "复制已截部分")
-            if alert.runModal() == .alertFirstButtonReturn {
+            let response = alert.runModal()
+            guard !stopped else { return }
+            if response == .alertFirstButtonReturn {
                 finishing = false; panel.finishButton.isEnabled = true; panel.translateButton.isEnabled = true
                 if let source {
                     do { try await startFrames(source) }
@@ -172,10 +181,17 @@ final class LongCapture {
                 return
             }
         }
+        guard !stopped else { return }
         do {
+            panel.message.stringValue = "正在导出长图…"
             let image = try await stitcher.image()
             guard !stopped else { return }
-            try ImageClipboard.copy(image)
+            let png = try await Task.detached(priority: .userInitiated) {
+                try autoreleasepool { try image.png() }
+            }.value
+            guard !stopped else { return }
+            try ImageClipboard.copyPNGData(png)
+            onClipboardWrite?()
             logger.notice("Scroll capture copied; size: \(image.width)x\(image.height); segments: \(self.frameCount)")
             let message = "已复制\(frameCount > 1 ? "长图" : "图片") · \(image.width) × \(image.height)"
             close(); onEnd?(translate || onCopied != nil ? nil : message)

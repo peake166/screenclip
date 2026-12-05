@@ -25,6 +25,7 @@ import Carbon
     private let statusIcon = NSImageView()
     private let spinner = NSProgressIndicator()
     var onPin: ((Raster, CaptureRegion) -> Void)?
+    var onClipboardWrite: (() -> Void)?
 
     init(pasteboard: NSPasteboard = .general, dismissAfter: TimeInterval = 15, recognitionTimeout: TimeInterval = 120,
          recognize: @escaping (Raster) async throws -> String = { try await TextRecognizer.recognizeDocument($0, maximumCharacters: nil).text }) {
@@ -154,6 +155,7 @@ import Carbon
     private func copyRecognizedText(_ text: String) {
         board.clearContents()
         guard board.setString(text, forType: .string) else { fail("复制失败，请重试"); return }
+        onClipboardWrite?()
         phase = .copied; status.stringValue = "已复制文字"; status.textColor = .labelColor
         status.toolTip = nil
         statusIcon.image = NSImage(systemSymbolName: "checkmark.circle.fill", accessibilityDescription: nil)?
@@ -191,7 +193,7 @@ import Carbon
     }
 
     private func installDismissalEvents() {
-        cancelKeys.register(id: CaptureHotKeyID.resultCancel, key: UInt32(kVK_Escape), modifiers: 0) { [weak self] in self?.close() }
+        // Do not register a global Escape hotkey here so other apps keep their Escape key.
         localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .rightMouseDown]) { [weak self] event in
             let consumed = MainActor.assumeIsolated {
                 guard let self else { return false }

@@ -26,7 +26,7 @@ with tempfile.TemporaryDirectory(prefix="screenclip-signing-", dir=app.parent) a
     info = plistlib.loads(info_file.read_bytes())
     info["CFBundleVersion"] += ".1"
     info_file.write_bytes(plistlib.dumps(info))
-    subprocess.run(["codesign", "--force", "--timestamp=none", "--sign", identity, str(next_version)], check=True, capture_output=True)
+    subprocess.run(["codesign", "--force", "--options", "runtime", "--timestamp=none", "--sign", identity, str(next_version)], check=True, capture_output=True)
     for target, reference in [(next_version, app), (app, next_version)]:
         result = subprocess.run(["codesign", "--verify", "--strict", "-R", "=" + requirement(reference), str(target)], capture_output=True, text=True)
         if result.returncode:

@@ -205,11 +205,23 @@ final class TranslationSettingsWindow: NSWindow, NSWindowDelegate, NSComboBoxDel
                 let translated: String
                 let sample = config.target == .english ? "更改已保存，你可以关闭这个窗口。" : "Your changes have been saved. You can close this window."
                 if config.provider == .system {
-                    translated = try await self.system.translate(sample, to: config.target)
+                    translated = try await withThrowingTaskGroup(of: String.self) { group in
+                        group.addTask { @MainActor in
+                            try await self.system.translate(sample, to: config.target)
+                        }
+                        group.addTask {
+                            try await Task.sleep(nanoseconds: 30_000_000_000)
+                            throw TranslationFailure.network
+                        }
+                        guard let value = try await group.next() else { throw TranslationFailure.emptyResponse }
+                        group.cancelAll()
+                        return value
+                    }
                 } else {
-                    let key: String
-                    if let edited = self.keyEdits[config.provider] { key = edited }
-                    else { key = try self.store.key(for: config.provider) ?? "" }
+                    let rawKey: String
+                    if let edited = self.keyEdits[config.provider] { rawKey = edited }
+                    else { rawKey = try self.store.key(for: config.provider) ?? "" }
+                    let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !key.isEmpty else { throw TranslationFailure.missingKey }
                     translated = try await self.cloud.translate(sample, settings: config, key: key)
                 }

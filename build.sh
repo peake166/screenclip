@@ -34,8 +34,8 @@ cat > .build/App/Contents/Info.plist <<'PLIST'
 <key>CFBundleName</key><string>截图助手</string>
 <key>CFBundleDisplayName</key><string>截图助手</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>1.10.0</string>
-<key>CFBundleVersion</key><string>30</string>
+<key>CFBundleShortVersionString</key><string>1.11.0</string>
+<key>CFBundleVersion</key><string>31</string>
 <key>CFBundleIconFile</key><string>AppIcon</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>LSUIElement</key><true/>
@@ -52,7 +52,7 @@ if [[ -z "$screenclip_identity" ]]; then
   print -u2 "No development signing identity found; ad hoc builds require new screen permission after updates."
   screenclip_identity="-"
 fi
-codesign --force --timestamp=none --sign "$screenclip_identity" .build/App
+codesign --force --options runtime --timestamp=none --sign "$screenclip_identity" .build/App
 destination="${1:-dist/截图助手.app}"
 ditto .build/App "$destination"
 codesign --verify --deep --strict "$destination"

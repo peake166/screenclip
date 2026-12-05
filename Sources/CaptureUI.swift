@@ -137,6 +137,7 @@ final class SelectionController {
     private let screens: () -> [NSScreen]
     private let captureSnapshots: @MainActor ([NSScreen]) async throws -> [FrozenScreenFrame]
     private let presentWindows: Bool
+    private let failOnEmptyScreens: Bool
     private let cancelKeys = HotKeys()
     private let preparationTimeout: TimeInterval
     private var preparation: Task<Void, Never>?
@@ -145,9 +146,11 @@ final class SelectionController {
     private var frozenScreens: [FrozenScreenFrame] = []
 
     init(screens: @escaping () -> [NSScreen] = { NSScreen.screens }, presentWindows: Bool = true,
+         failOnEmptyScreens: Bool = true,
          preparationTimeout: TimeInterval = 10,
          captureSnapshots: @escaping @MainActor ([NSScreen]) async throws -> [FrozenScreenFrame] = FrozenScreenCapture.capture) {
-        self.screens = screens; self.presentWindows = presentWindows; self.captureSnapshots = captureSnapshots
+        self.screens = screens; self.presentWindows = presentWindows
+        self.failOnEmptyScreens = failOnEmptyScreens; self.captureSnapshots = captureSnapshots
         self.preparationTimeout = preparationTimeout
     }
 
@@ -164,7 +167,10 @@ final class SelectionController {
             return event
         }
         let available = screens()
-        guard !available.isEmpty else { return }
+        guard !available.isEmpty else {
+            if failOnEmptyScreens { end(.failure(CaptureError.missingDisplay)) }
+            return
+        }
         if scrolling {
             do { try present(available, snapshots: [], scrolling: true, prompt: prompt) }
             catch { end(.failure(error)) }
@@ -207,8 +213,9 @@ final class SelectionController {
         }
         frozenScreens = snapshots
         for screen in screens {
-            let window = SelectionWindow(contentRect: screen.frame, styleMask: .borderless,
+            let window = SelectionWindow(contentRect: CGRect(origin: .zero, size: screen.frame.size), styleMask: .borderless,
                                          backing: .buffered, defer: false, screen: screen)
+            window.setFrame(screen.frame, display: false)
             window.isOpaque = !scrolling; window.backgroundColor = .clear
             window.level = .screenSaver
             window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]

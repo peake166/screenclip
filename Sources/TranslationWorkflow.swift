@@ -36,6 +36,7 @@ final class TranslationWorkflow {
     private var task: Task<Void, Never>?
     private struct CloudRequest {
         let generation: UUID
+        let provider: TranslationProvider
         let task: Task<Void, Never>
     }
     // Keep cancelled requests here until the provider actually returns. A provider
@@ -77,6 +78,7 @@ final class TranslationWorkflow {
     func retranslate(settings: TranslationSettings) {
         guard !original.isEmpty else { retry(); return }
         cancel()
+        cloudConcurrency = 2
         self.settings = settings; results = Array(repeating: nil, count: pieces.count); translated = ""
         run()
     }
@@ -207,7 +209,9 @@ final class TranslationWorkflow {
     }
     private func scheduleCloudRequests() {
         guard let token = cloudGeneration, generation == token, phase.isBusy else { return }
-        while cloudRequests.count < cloudConcurrency, cloudFailure == nil, !pendingCloudPieces.isEmpty {
+        let activeForProvider = cloudRequests.values.filter { $0.provider == settings.provider }.count
+        var slotsUsed = activeForProvider
+        while slotsUsed < cloudConcurrency, cloudFailure == nil, !pendingCloudPieces.isEmpty {
             let index = pendingCloudPieces.removeFirst(), id = UUID()
             let text = pieces[index], configuration = settings, operation = translate
             let request = Task { [weak self] in
@@ -219,13 +223,22 @@ final class TranslationWorkflow {
                 } catch { result = .failure(error) }
                 self?.completeCloudRequest(id: id, index: index, token: token, result: result)
             }
-            cloudRequests[id] = CloudRequest(generation: token, task: request)
+            cloudRequests[id] = CloudRequest(generation: token, provider: configuration.provider, task: request)
+            slotsUsed += 1
         }
         guard !cloudRequests.values.contains(where: { $0.generation == token }) else { return }
         if let cloudFailure {
             finishStage(); phase = .failed(cloudFailure); cloudGeneration = nil; onChange?()
         } else if pendingCloudPieces.isEmpty {
             finishStage(); phase = .finished; cloudGeneration = nil; onChange?()
+        }
+    }
+    private static func isFatalCloudError(_ error: Error) -> Bool {
+        guard let failure = error as? TranslationFailure else { return false }
+        switch failure {
+        case .missingKey, .invalidKey, .credentials, .invalidModel, .quotaExceeded: return true
+        case .rejected(let status): return status == 401 || status == 402
+        default: return false
         }
     }
     private func completeCloudRequest(id: UUID, index: Int, token: UUID, result: Result<String, Error>) {
@@ -240,9 +253,20 @@ final class TranslationWorkflow {
                 logger.error("Translation failed: domain=\(nativeError.domain, privacy: .public); code=\(nativeError.code)")
                 if let failure = error as? TranslationFailure, case .rejected(429) = failure { cloudConcurrency = 1 }
                 if cloudFailure == nil { cloudFailure = error.localizedDescription }
+                if Self.isFatalCloudError(error) {
+                    let failureMessage = cloudFailure ?? error.localizedDescription
+                    cancelCloudRequests()
+                    phase = .failed(failureMessage)
+                    onChange?()
+                    return
+                }
             }
-            phase = .translating(min(completedCount + 1, pieces.count), pieces.count)
-            armDeadline(translationTimeout); onChange?()
+            let hasMore = (!pendingCloudPieces.isEmpty && cloudFailure == nil)
+                || cloudRequests.values.contains(where: { $0.generation == token })
+            if hasMore {
+                phase = .translating(min(completedCount + 1, pieces.count), pieces.count)
+                armDeadline(translationTimeout); onChange?()
+            }
         }
         // A stale completion only frees its occupied slot. It cannot write text,
         // replace the current error, or restart work from the cancelled run.
