@@ -10,7 +10,7 @@ enum CaptureHotKeyID {
 }
 
 enum ShortcutAction: String, CaseIterable {
-    case copy, scroll, translate, pinCapture, pinClipboard, clipboard
+    case copy, scroll, translate, pinCapture, pinClipboard, clipboard, quickStickyNote, stickyNotes, toggleStickyNotes
     var title: String {
         switch self {
         case .copy: return "截图并复制"
@@ -19,6 +19,9 @@ enum ShortcutAction: String, CaseIterable {
         case .pinCapture: return "截图并贴图"
         case .pinClipboard: return "贴出剪贴板图片"
         case .clipboard: return "剪贴板历史"
+        case .quickStickyNote: return "快速新建便签"
+        case .stickyNotes: return "便签库"
+        case .toggleStickyNotes: return "显隐桌面便签"
         }
     }
     var hotKeyID: UInt32 {
@@ -29,6 +32,9 @@ enum ShortcutAction: String, CaseIterable {
         case .clipboard: return 6
         case .pinCapture: return 9
         case .pinClipboard: return 10
+        case .stickyNotes: return 11
+        case .toggleStickyNotes: return 12
+        case .quickStickyNote: return 13
         }
     }
     var symbolName: String {
@@ -39,6 +45,9 @@ enum ShortcutAction: String, CaseIterable {
         case .pinCapture: return "pin"
         case .pinClipboard: return "photo.on.rectangle"
         case .clipboard: return "doc.on.clipboard"
+        case .quickStickyNote: return "square.and.pencil"
+        case .stickyNotes: return "note.text"
+        case .toggleStickyNotes: return "eye.slash"
         }
     }
 }
@@ -54,7 +63,10 @@ struct Shortcut: Codable, Equatable {
         .translate: Shortcut(keyCode: UInt32(kVK_ANSI_6), modifiers: UInt32(controlKey | optionKey | cmdKey), keyLabel: "6"),
         .pinCapture: Shortcut(keyCode: UInt32(kVK_ANSI_7), modifiers: UInt32(controlKey | optionKey | cmdKey), keyLabel: "7"),
         .pinClipboard: Shortcut(keyCode: UInt32(kVK_ANSI_P), modifiers: UInt32(controlKey | optionKey | cmdKey), keyLabel: "P"),
-        .clipboard: Shortcut(keyCode: UInt32(kVK_ANSI_V), modifiers: UInt32(shiftKey | cmdKey), keyLabel: "V")
+        .clipboard: Shortcut(keyCode: UInt32(kVK_ANSI_V), modifiers: UInt32(shiftKey | cmdKey), keyLabel: "V"),
+        .quickStickyNote: Shortcut(keyCode: UInt32(kVK_ANSI_N), modifiers: UInt32(controlKey | optionKey | cmdKey), keyLabel: "N"),
+        .stickyNotes: Shortcut(keyCode: UInt32(kVK_ANSI_B), modifiers: UInt32(controlKey | optionKey | cmdKey), keyLabel: "B"),
+        .toggleStickyNotes: Shortcut(keyCode: UInt32(kVK_ANSI_H), modifiers: UInt32(controlKey | optionKey | cmdKey), keyLabel: "H")
     ]
     var isValid: Bool {
         let modifiersOnly: Set<UInt32> = [54, 55, 56, 57, 58, 59, 60, 61, 62, 63]
@@ -100,6 +112,9 @@ final class ShortcutPreferences {
         let pinCapture: Shortcut?
         let pinClipboard: Shortcut?
         let clipboard: Shortcut?
+        let quickStickyNote: Shortcut?
+        let stickyNotes: Shortcut?
+        let toggleStickyNotes: Shortcut?
         let version: Int?
     }
     init(defaults: UserDefaults = .standard, apply: @escaping ([ShortcutAction: Shortcut]) -> Bool) {
@@ -118,11 +133,41 @@ final class ShortcutPreferences {
             var pinClipboard = saved.pinClipboard
             if (saved.version ?? 0) < 4, let proposed = Shortcut.defaults[.pinClipboard],
                ![saved.copy, saved.scroll, translated, clipboard, pinCapture].compactMap({ $0 }).contains(where: { $0.matches(proposed) }) { pinClipboard = proposed }
-            let values = [saved.copy, saved.scroll, translated, pinCapture, pinClipboard, clipboard].compactMap { $0 }
+            var quickStickyNote = saved.quickStickyNote
+            var stickyNotes = saved.stickyNotes
+            var toggleStickyNotes = saved.toggleStickyNotes
+            let ver = saved.version ?? 0
+            if ver < 5 {
+                if let proposed = Shortcut.defaults[.quickStickyNote],
+                   ![saved.copy, saved.scroll, translated, clipboard, pinCapture, pinClipboard].compactMap({ $0 }).contains(where: { $0.matches(proposed) }) {
+                    quickStickyNote = proposed
+                }
+                if let proposed = Shortcut.defaults[.stickyNotes],
+                   ![saved.copy, saved.scroll, translated, clipboard, pinCapture, pinClipboard, quickStickyNote].compactMap({ $0 }).contains(where: { $0.matches(proposed) }) {
+                    stickyNotes = proposed
+                }
+                if let proposed = Shortcut.defaults[.toggleStickyNotes],
+                   ![saved.copy, saved.scroll, translated, clipboard, pinCapture, pinClipboard, quickStickyNote, stickyNotes].compactMap({ $0 }).contains(where: { $0.matches(proposed) }) {
+                    toggleStickyNotes = proposed
+                }
+            } else if ver < 6 {
+                let quickDefault = Shortcut.defaults[.quickStickyNote]!
+                let hubDefault = Shortcut.defaults[.stickyNotes]!
+                let others = [saved.copy, saved.scroll, translated, clipboard, pinCapture, pinClipboard, toggleStickyNotes].compactMap { $0 }
+                if let existingHub = stickyNotes, existingHub.matches(quickDefault) {
+                    quickStickyNote = quickDefault
+                    stickyNotes = others.contains(where: { $0.matches(hubDefault) }) ? nil : hubDefault
+                } else if quickStickyNote == nil,
+                          !(others + [stickyNotes].compactMap { $0 }).contains(where: { $0.matches(quickDefault) }) {
+                    quickStickyNote = quickDefault
+                }
+            }
+            let values = [saved.copy, saved.scroll, translated, pinCapture, pinClipboard, clipboard, quickStickyNote, stickyNotes, toggleStickyNotes].compactMap { $0 }
             guard values.allSatisfy(\.isValid), !values.enumerated().contains(where: { index, value in values.dropFirst(index + 1).contains(where: { $0.matches(value) }) }) else { return }
             bindings = [:]
             bindings[.copy] = saved.copy; bindings[.scroll] = saved.scroll; bindings[.translate] = translated
             bindings[.pinCapture] = pinCapture; bindings[.pinClipboard] = pinClipboard; bindings[.clipboard] = clipboard
+            bindings[.quickStickyNote] = quickStickyNote; bindings[.stickyNotes] = stickyNotes; bindings[.toggleStickyNotes] = toggleStickyNotes
         }
     }
     func change(_ action: ShortcutAction, to shortcut: Shortcut?) -> String? {
@@ -142,7 +187,9 @@ final class ShortcutPreferences {
         if let data = try? JSONEncoder().encode(Saved(
             copy: proposed[.copy], scroll: proposed[.scroll], translate: proposed[.translate],
             pinCapture: proposed[.pinCapture], pinClipboard: proposed[.pinClipboard],
-            clipboard: proposed[.clipboard], version: 4
+            clipboard: proposed[.clipboard], quickStickyNote: proposed[.quickStickyNote],
+            stickyNotes: proposed[.stickyNotes], toggleStickyNotes: proposed[.toggleStickyNotes],
+            version: 6
         )) {
             defaults.set(data, forKey: Self.storageKey)
         }

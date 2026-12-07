@@ -9,6 +9,9 @@ private extension ShortcutAction {
         case .pinCapture: return .amber
         case .pinClipboard: return .amber
         case .clipboard: return .slate
+        case .quickStickyNote: return .amber
+        case .stickyNotes: return .blue
+        case .toggleStickyNotes: return .teal
         }
     }
 
@@ -20,12 +23,18 @@ private extension ShortcutAction {
         case .pinCapture: return "常驻置顶悬浮窗"
         case .pinClipboard: return "剪贴板图片"
         case .clipboard: return "搜索与粘贴"
+        case .quickStickyNote: return "直接弹出记事卡片"
+        case .stickyNotes: return "管理与挑选贴屏"
+        case .toggleStickyNotes: return "一键藏起或恢复"
         }
     }
 
     var compactDisplayTitle: String {
         switch self {
         case .pinClipboard: return "贴出剪贴板"
+        case .quickStickyNote: return "快速便签"
+        case .stickyNotes: return "便签库"
+        case .toggleStickyNotes: return "显隐便签"
         default: return title
         }
     }
@@ -300,7 +309,7 @@ final class MainWindow: NSWindow, NSWindowDelegate {
     private let shortcutsPanel = NSStackView()
 
     init(icon: NSImage?) {
-        super.init(contentRect: CGRect(x: 0, y: 0, width: 484, height: 404),
+        super.init(contentRect: CGRect(x: 0, y: 0, width: 484, height: 454),
                    styleMask: [.titled, .closable, .fullSizeContentView], backing: .buffered, defer: false)
         title = "截图助手"; titleVisibility = .hidden; titlebarAppearsTransparent = true
         isReleasedWhenClosed = false; isMovableByWindowBackground = true
@@ -394,6 +403,17 @@ final class MainWindow: NSWindow, NSWindowDelegate {
         loginItemApproval.setAccessibilityLabel("在系统设置中允许登录时启动")
         loginItemApproval.isHidden = true
 
+        let pinFileButton = PillActionButton(
+            title: "选图贴屏…",
+            symbolName: "folder",
+            style: .subtle,
+            target: self,
+            action: #selector(pinFilePressed)
+        )
+        pinFileButton.fixedHeight = 26
+        pinFileButton.horizontalPadding = 10
+        pinFileButton.setAccessibilityLabel("选择本地图片贴到屏幕")
+
         let translationSettings = PillActionButton(
             title: "翻译设置…",
             symbolName: "gearshape",
@@ -404,7 +424,7 @@ final class MainWindow: NSWindow, NSWindowDelegate {
         translationSettings.fixedHeight = 26
         translationSettings.horizontalPadding = 10
 
-        let footerBar = NSStackView(views: [loginItem, loginItemApproval, NSView(), translationSettings])
+        let footerBar = NSStackView(views: [loginItem, loginItemApproval, NSView(), pinFileButton, translationSettings])
         footerBar.orientation = .horizontal; footerBar.alignment = .centerY; footerBar.spacing = 8
         footerBar.translatesAutoresizingMaskIntoConstraints = false
         effect.addSubview(footerBar)
@@ -443,7 +463,7 @@ final class MainWindow: NSWindow, NSWindowDelegate {
         row1.widthAnchor.constraint(equalTo: grid.widthAnchor).isActive = true
         row2.widthAnchor.constraint(equalTo: grid.widthAnchor).isActive = true
 
-        // Bottom 3-column InsetCard for Clipboard Pin, Pick Local File, Clipboard History.
+        // Bottom 4-column InsetCard for Clipboard Pin, Clipboard History, Quick Sticky Note, Sticky Notes Library.
         let stripCard = InsetCardView(radius: 13)
         stripCard.translatesAutoresizingMaskIntoConstraints = false
         let pinClipBtn = CompactStripActionButton(
@@ -456,15 +476,6 @@ final class MainWindow: NSWindow, NSWindowDelegate {
         pinClipBtn.target = self; pinClipBtn.action = #selector(pinClipboardPressed)
         stripButtons[.pinClipboard] = pinClipBtn
 
-        let pickFileBtn = CompactStripActionButton(
-            accessibilityName: "选择本地图片贴到屏幕",
-            displayName: "选图贴屏…",
-            fallbackMeta: "本地图片",
-            symbolName: "folder",
-            tone: .blue
-        )
-        pickFileBtn.target = self; pickFileBtn.action = #selector(pinFilePressed)
-
         let historyBtn = CompactStripActionButton(
             accessibilityName: ShortcutAction.clipboard.title,
             displayName: ShortcutAction.clipboard.compactDisplayTitle,
@@ -475,9 +486,30 @@ final class MainWindow: NSWindow, NSWindowDelegate {
         historyBtn.target = self; historyBtn.action = #selector(clipboardPressed)
         stripButtons[.clipboard] = historyBtn
 
+        let quickStickyBtn = CompactStripActionButton(
+            accessibilityName: ShortcutAction.quickStickyNote.title,
+            displayName: ShortcutAction.quickStickyNote.compactDisplayTitle,
+            fallbackMeta: ShortcutAction.quickStickyNote.subtitle,
+            symbolName: ShortcutAction.quickStickyNote.symbolName,
+            tone: ShortcutAction.quickStickyNote.tone
+        )
+        quickStickyBtn.target = self; quickStickyBtn.action = #selector(quickStickyNotePressed)
+        stripButtons[.quickStickyNote] = quickStickyBtn
+
+        let stickyHubBtn = CompactStripActionButton(
+            accessibilityName: ShortcutAction.stickyNotes.title,
+            displayName: ShortcutAction.stickyNotes.compactDisplayTitle,
+            fallbackMeta: ShortcutAction.stickyNotes.subtitle,
+            symbolName: ShortcutAction.stickyNotes.symbolName,
+            tone: ShortcutAction.stickyNotes.tone
+        )
+        stickyHubBtn.target = self; stickyHubBtn.action = #selector(stickyNotesPressed)
+        stripButtons[.stickyNotes] = stickyHubBtn
+
         let sep1 = HairlineDivider(vertical: true)
         let sep2 = HairlineDivider(vertical: true)
-        let stripRow = NSStackView(views: [pinClipBtn, sep1, pickFileBtn, sep2, historyBtn])
+        let sep3 = HairlineDivider(vertical: true)
+        let stripRow = NSStackView(views: [pinClipBtn, sep1, historyBtn, sep2, quickStickyBtn, sep3, stickyHubBtn])
         stripRow.orientation = .horizontal; stripRow.spacing = 0; stripRow.alignment = .centerY
         stripRow.distribution = .fill
         stripRow.translatesAutoresizingMaskIntoConstraints = false
@@ -487,10 +519,12 @@ final class MainWindow: NSWindow, NSWindowDelegate {
             stripRow.trailingAnchor.constraint(equalTo: stripCard.trailingAnchor),
             stripRow.topAnchor.constraint(equalTo: stripCard.topAnchor),
             stripRow.bottomAnchor.constraint(equalTo: stripCard.bottomAnchor),
-            pinClipBtn.widthAnchor.constraint(equalTo: pickFileBtn.widthAnchor),
-            pickFileBtn.widthAnchor.constraint(equalTo: historyBtn.widthAnchor),
+            pinClipBtn.widthAnchor.constraint(equalTo: historyBtn.widthAnchor),
+            historyBtn.widthAnchor.constraint(equalTo: quickStickyBtn.widthAnchor),
+            quickStickyBtn.widthAnchor.constraint(equalTo: stickyHubBtn.widthAnchor),
             sep1.heightAnchor.constraint(equalTo: stripCard.heightAnchor, constant: -20),
-            sep2.heightAnchor.constraint(equalTo: stripCard.heightAnchor, constant: -20)
+            sep2.heightAnchor.constraint(equalTo: stripCard.heightAnchor, constant: -20),
+            sep3.heightAnchor.constraint(equalTo: stripCard.heightAnchor, constant: -20)
         ])
         operationsPanel.addArrangedSubview(stripCard)
         stripCard.widthAnchor.constraint(equalTo: operationsPanel.widthAnchor).isActive = true
@@ -507,6 +541,9 @@ final class MainWindow: NSWindow, NSWindowDelegate {
             case .pinCapture: tile.action = #selector(pinCapturePressed)
             case .pinClipboard: tile.action = #selector(pinClipboardPressed)
             case .clipboard: tile.action = #selector(clipboardPressed)
+            case .quickStickyNote: tile.action = #selector(quickStickyNotePressed)
+            case .stickyNotes: tile.action = #selector(stickyNotesPressed)
+            case .toggleStickyNotes: tile.action = #selector(toggleStickyNotesPressed)
             }
             heroTiles[action] = tile
             return tile
@@ -554,7 +591,7 @@ final class MainWindow: NSWindow, NSWindowDelegate {
 
             let row = NSView()
             row.translatesAutoresizingMaskIntoConstraints = false
-            row.heightAnchor.constraint(equalToConstant: 40).isActive = true
+            row.heightAnchor.constraint(equalToConstant: 32).isActive = true
             let content = NSStackView(views: [badge, label, NSView(), recorder])
             content.orientation = .horizontal; content.alignment = .centerY; content.spacing = 10
             content.translatesAutoresizingMaskIntoConstraints = false
@@ -645,6 +682,9 @@ final class MainWindow: NSWindow, NSWindowDelegate {
     @objc private func pinCapturePressed() { onCapture?(.pinCapture) }
     @objc private func pinClipboardPressed() { onCapture?(.pinClipboard) }
     @objc private func clipboardPressed() { onCapture?(.clipboard) }
+    @objc private func quickStickyNotePressed() { onCapture?(.quickStickyNote) }
+    @objc private func stickyNotesPressed() { onCapture?(.stickyNotes) }
+    @objc private func toggleStickyNotesPressed() { onCapture?(.toggleStickyNotes) }
     @objc private func translationSettingsPressed() { stopRecording(); onTranslationSettings?() }
     @objc private func pinFilePressed() { stopRecording(); onPinImageFile?() }
     @objc private func loginItemPressed() { onLoginItemChange?(loginItem.state == .on) }

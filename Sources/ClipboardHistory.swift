@@ -271,6 +271,13 @@ final class ClipboardHistory {
             DispatchQueue.main.async { completion(data) }
         }
     }
+    func loadFullText(_ id: UUID, completion: @escaping (String?) -> Void) {
+        guard let store else { completion(nil); return }
+        worker.async {
+            let text = autoreleasepool { (try? store.read(id))?.text }
+            DispatchQueue.main.async { completion(text) }
+        }
+    }
     func setPinned(_ id: UUID, _ value: Bool) { enqueue { try $0.setPinned(id, value) } }
     func movePinned(_ id: UUID, delta: Int, within visiblePinnedIDs: [UUID]? = nil) { enqueue { try $0.movePinned(id, delta: delta, within: visiblePinnedIDs) } }
     func movePinnedToTop(_ id: UUID) { enqueue { try $0.movePinnedToTop(id) } }

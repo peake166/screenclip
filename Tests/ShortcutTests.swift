@@ -60,6 +60,43 @@ struct ShortcutTests {
         let conflictMigration = ShortcutPreferences(defaults: defaults) { _ in true }
         check(conflictMigration.bindings[.copy] == Shortcut.defaults[.translate] && conflictMigration.bindings[.translate] == nil,
               "upgrading never takes an existing shortcut away for translation")
+        struct LegacyV4: Encodable {
+            let copy: Shortcut?; let scroll: Shortcut?; let translate: Shortcut?
+            let pinCapture: Shortcut?; let pinClipboard: Shortcut?; let clipboard: Shortcut?
+            let version: Int
+        }
+        let v4Data = try! JSONEncoder().encode(LegacyV4(
+            copy: Shortcut.defaults[.quickStickyNote]!, scroll: Shortcut.defaults[.scroll]!,
+            translate: Shortcut.defaults[.translate]!, pinCapture: Shortcut.defaults[.pinCapture]!,
+            pinClipboard: Shortcut.defaults[.pinClipboard]!, clipboard: Shortcut.defaults[.clipboard]!,
+            version: 4
+        ))
+        defaults.set(v4Data, forKey: "captureShortcuts.v1")
+        let v6Migration = ShortcutPreferences(defaults: defaults) { _ in true }
+        check(v6Migration.bindings[.copy] == Shortcut.defaults[.quickStickyNote]
+              && v6Migration.bindings[.quickStickyNote] == nil
+              && v6Migration.bindings[.stickyNotes] == Shortcut.defaults[.stickyNotes]
+              && v6Migration.bindings[.toggleStickyNotes] == Shortcut.defaults[.toggleStickyNotes],
+              "upgrading v4 to v6 preserves conflicting shortcut and adds non-conflicting sticky note defaults")
+        struct LegacyV5: Encodable {
+            let copy: Shortcut?; let scroll: Shortcut?; let translate: Shortcut?
+            let pinCapture: Shortcut?; let pinClipboard: Shortcut?; let clipboard: Shortcut?
+            let stickyNotes: Shortcut?; let toggleStickyNotes: Shortcut?
+            let version: Int
+        }
+        let v5Data = try! JSONEncoder().encode(LegacyV5(
+            copy: Shortcut.defaults[.copy]!, scroll: Shortcut.defaults[.scroll]!,
+            translate: Shortcut.defaults[.translate]!, pinCapture: Shortcut.defaults[.pinCapture]!,
+            pinClipboard: Shortcut.defaults[.pinClipboard]!, clipboard: Shortcut.defaults[.clipboard]!,
+            stickyNotes: Shortcut.defaults[.quickStickyNote]!, toggleStickyNotes: Shortcut.defaults[.toggleStickyNotes]!,
+            version: 5
+        ))
+        defaults.set(v5Data, forKey: "captureShortcuts.v1")
+        let v5ToV6 = ShortcutPreferences(defaults: defaults) { _ in true }
+        check(v5ToV6.bindings[.quickStickyNote] == Shortcut.defaults[.quickStickyNote]
+              && v5ToV6.bindings[.stickyNotes] == Shortcut.defaults[.stickyNotes]
+              && v5ToV6.bindings[.toggleStickyNotes] == Shortcut.defaults[.toggleStickyNotes],
+              "upgrading v5 to v6 splits quickStickyNote (N) and stickyNotes library (B) cleanly")
         let modifierKey = Shortcut(keyCode: UInt32(kVK_Command), modifiers: UInt32(cmdKey), keyLabel: "⌘")
         check(!modifierKey.isValid, "a modifier by itself cannot be recorded")
         _ = NSApplication.shared
@@ -103,14 +140,18 @@ struct ShortcutTests {
             .translate: custom,
             .pinCapture: Shortcut.defaults[.pinCapture]!,
             .pinClipboard: Shortcut.defaults[.pinClipboard]!,
-            .clipboard: Shortcut.defaults[.clipboard]!
+            .clipboard: Shortcut.defaults[.clipboard]!,
+            .quickStickyNote: Shortcut.defaults[.quickStickyNote]!,
+            .stickyNotes: Shortcut.defaults[.stickyNotes]!,
+            .toggleStickyNotes: Shortcut.defaults[.toggleStickyNotes]!
         ]
         window.update(bindings: userBindings, permissionGranted: true)
         window.contentView!.layoutSubtreeIfNeeded()
         func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
         var dispatched: [ShortcutAction] = []
         window.onCapture = { dispatched.append($0) }
-        for action in ShortcutAction.allCases {
+        let operationsActions = ShortcutAction.allCases.filter { $0 != .toggleStickyNotes }
+        for action in operationsActions {
             guard let button = descendants(window.contentView!).compactMap({ $0 as? NSButton })
                 .first(where: { $0.accessibilityLabel() == action.title + "，快捷键 " + userBindings[action]!.display }) else {
                 check(false, "capture action exposes its current custom shortcut"); continue
@@ -121,6 +162,13 @@ struct ShortcutTests {
             }
             button.performClick(nil)
             check(dispatched.last == action, "the displayed action dispatches \(action.title)")
+        }
+        window.revealSettings()
+        window.contentView!.layoutSubtreeIfNeeded()
+        for action in ShortcutAction.allCases {
+            let hasRecorder = descendants(window.contentView!).compactMap({ $0 as? ShortcutRecorder })
+                .contains(where: { $0.accessibilityLabel() == action.title + "快捷键" })
+            check(hasRecorder, "shortcuts tab exposes recorder for \(action.title)")
         }
         window.close()
         if failures > 0 { print("\(failures) shortcut behavior checks failed"); exit(1) }

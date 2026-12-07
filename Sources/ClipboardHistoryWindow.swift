@@ -205,6 +205,7 @@ final class ClipboardHistoryWindow: NSPanel, NSTableViewDataSource, NSTableViewD
     private var pendingAction: (ClipboardPrimaryAction, Bool)?
     var onAction: ((ClipboardPrimaryAction) -> Void)?
     var onPinImageData: ((Data) -> Void)?
+    var onSaveAsStickyNote: ((String, String) -> Void)?
     var onDismiss: ((Bool) -> Void)?
 
     init(history: ClipboardHistory, previewIdleDelay: TimeInterval = 60, previewLoader: PreviewLoader? = nil) {
@@ -830,6 +831,18 @@ final class ClipboardHistoryWindow: NSPanel, NSTableViewDataSource, NSTableViewD
             }
         }
     }
+    @objc func saveSelectedAsStickyNote() {
+        guard !busy, let entry = selectedEntry, !entry.text.isEmpty else { return }
+        busy = true; updatePreview(); let token = sessionToken
+        let suggestedTitle = entry.hasCustomNote ? (entry.note ?? "") : ""
+        history.loadFullText(entry.id) { [weak self] text in
+            guard let self, self.sessionToken == token else { return }
+            self.busy = false
+            let resolved = (text?.isEmpty == false) ? text! : entry.text
+            self.hidingForAction = true; self.orderOut(nil); self.hidingForAction = false
+            self.onSaveAsStickyNote?(resolved, suggestedTitle)
+        }
+    }
     private func purgeEntryCaches(_ id: UUID) {
         previewCacheEpoch = UUID()
         previewCache.removeObject(forKey: id as NSUUID)
@@ -885,6 +898,7 @@ final class ClipboardHistoryWindow: NSPanel, NSTableViewDataSource, NSTableViewD
         add("仅复制", #selector(copyOnly), key: "\r", enabled: entry != nil)
         add("粘贴为纯文本", #selector(pastePlain), key: "\r", flags: [.command, .shift], enabled: entry?.text.isEmpty == false)
         add("贴到屏幕", #selector(pinSelectedToScreen), key: "p", flags: [.command, .option], enabled: entry?.hasImage == true)
+        add("存为便签", #selector(saveSelectedAsStickyNote), enabled: entry?.text.isEmpty == false)
         menu.addItem(.separator())
         add("管理标签与备注…", #selector(openTagEditor), key: "t", enabled: entry != nil)
         add("修改备注名…", #selector(openNoteEditor), key: "e", enabled: entry != nil)

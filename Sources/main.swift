@@ -33,6 +33,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var toast: NSPanel?
     private let captureResult = CaptureResultController()
     private let pinnedImages = PinnedImageManager()
+    private let stickyNotes = StickyNotesManager()
     private var activationObserver: NSObjectProtocol?
     private var permissionAlertVisible = false
     private let logger = Logger(subsystem: "com.local.screenclip", category: "Capture")
@@ -61,6 +62,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         captureMenuItems[.pinClipboard] = add(menu, "贴出剪贴板图片", #selector(pinClipboardImage))
         add(menu, "选择图片贴到屏幕…", #selector(pinImageFromFile))
         captureMenuItems[.clipboard] = add(menu, "剪贴板历史", #selector(showClipboard))
+        captureMenuItems[.quickStickyNote] = add(menu, "快速新建便签", #selector(quickCreateStickyNote))
+        captureMenuItems[.stickyNotes] = add(menu, "便签库", #selector(showStickyNotes))
+        captureMenuItems[.toggleStickyNotes] = add(menu, "显隐桌面便签", #selector(toggleStickyNotesVisibility))
         let pinnedSep = NSMenuItem.separator()
         menu.addItem(pinnedSep)
         pinnedSeparatorItem = pinnedSep
@@ -84,10 +88,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         pinnedImages.onChange = { [weak self] in self?.refreshPinnedMenuItems() }
         refreshPinnedMenuItems()
+        stickyNotes.onChange = { [weak self] in self?.refreshPermissionLabel() }
+        stickyNotes.onNotify = { [weak self] message in self?.showToast(message) }
         let shortcutsOK = configureShortcuts(preferences.bindings, rollback: false)
         logger.notice("Started; shortcuts registered: \(shortcutsOK); screen permission: \(CGPreflightScreenCaptureAccess())")
         TextRecognizer.warmUp()
         clipboardHistory.start()
+        stickyNotes.restoreDesktopNotes()
         if LoginItemLaunch.shouldShowWindow(for: NSAppleEventManager.shared().currentAppleEvent) {
             showHelp()
             if !shortcutsOK {
@@ -179,7 +186,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func refreshPermissionLabel() {
         helpWindow?.update(bindings: preferences.bindings, permissionGranted: CGPreflightScreenCaptureAccess())
         for action in ShortcutAction.allCases {
-            let title = action == .scroll ? "滚动截图 / 完成" : action.title
+            let title: String
+            switch action {
+            case .scroll:
+                title = "滚动截图 / 完成"
+            case .toggleStickyNotes:
+                let count = stickyNotes.desktopPinnedCount
+                captureMenuItems[action]?.isHidden = count == 0
+                if count == 0 {
+                    title = action.title
+                } else {
+                    title = stickyNotes.areDesktopNotesHidden ? "恢复桌面便签 (\(count))" : "隐藏全部便签 (\(count))"
+                }
+            default:
+                title = action.title
+            }
             captureMenuItems[action]?.title = title + (preferences.bindings[action].map { "    " + $0.display } ?? "")
         }
     }
@@ -230,7 +251,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .pinCapture: capturePin()
         case .pinClipboard: pinClipboardImage()
         case .clipboard: showClipboard()
+        case .quickStickyNote: quickCreateStickyNote()
+        case .stickyNotes: showStickyNotes()
+        case .toggleStickyNotes: toggleStickyNotesVisibility()
         }
+    }
+
+    @objc private func quickCreateStickyNote() {
+        guard NSApp.modalWindow == nil else { return }
+        guard session == nil, !selecting else { showToast("请先结束当前截图"); return }
+        captureResult.close()
+        clipboardPaster.cancel(); clipboardWindow?.dismiss()
+        helpWindow?.stopRecording()
+        rememberTarget()
+        if let app = priorApplication, let bundleID = app.bundleIdentifier {
+            stickyNotes.setActiveExternalApp(StickyNoteAppTarget(bundleID: bundleID, name: app.localizedName ?? bundleID), present: false)
+        }
+        _ = stickyNotes.quickCreateStickyNote()
+    }
+
+    @objc private func showStickyNotes() {
+        guard NSApp.modalWindow == nil else { return }
+        guard session == nil, !selecting else { showToast("请先结束当前截图"); return }
+        captureResult.close()
+        clipboardPaster.cancel(); clipboardWindow?.dismiss()
+        helpWindow?.stopRecording()
+        rememberTarget()
+        if let app = priorApplication, let bundleID = app.bundleIdentifier {
+            stickyNotes.setActiveExternalApp(StickyNoteAppTarget(bundleID: bundleID, name: app.localizedName ?? bundleID), present: false)
+        }
+        stickyNotes.toggleHub()
+    }
+
+    @objc private func toggleStickyNotesVisibility() {
+        guard NSApp.modalWindow == nil else { return }
+        stickyNotes.toggleAllDesktopHidden()
     }
 
     @objc private func showClipboard() {
@@ -266,6 +321,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 } catch {
                     self.showToast(error.localizedDescription)
                 }
+            }
+            window.onSaveAsStickyNote = { [weak self] text, suggestedTitle in
+                guard let self else { return }
+                self.clipboardTarget = nil
+                _ = self.stickyNotes.createFromClipboard(text: text, suggestedTitle: suggestedTitle, openInHub: true)
+                self.showToast("已保存到桌面便签")
             }
             window.onDismiss = { [weak self] reactivateTarget in
                 self?.clipboardPaster.cancel()
@@ -629,6 +690,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         selector.cancel()
         captureResult.close()
         pinnedImages.closeAll()
+        stickyNotes.flush()
         clipboardHistory.stop(); clipboardPaster.cancel()
         Task { @MainActor in
             var replied = false
@@ -646,8 +708,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         return .terminateLater
     }
-    func applicationWillTerminate(_ notification: Notification) { clipboardHistory.stop() }
-    @objc func quit() { selector.cancel(); captureResult.close(); pinnedImages.closeAll(); clipboardHistory.stop(); clipboardPaster.cancel(); clipboardWindow?.close(); session?.cancel(); translationOverlay?.close(); translationWindow?.close(); translationSettingsWindow?.close(); NSApp.terminate(nil) }
+    func applicationWillTerminate(_ notification: Notification) { stickyNotes.flush(); clipboardHistory.stop() }
+    @objc func quit() { selector.cancel(); captureResult.close(); pinnedImages.closeAll(); stickyNotes.closeAllPanelsOnly(); clipboardHistory.stop(); clipboardPaster.cancel(); clipboardWindow?.close(); session?.cancel(); translationOverlay?.close(); translationWindow?.close(); translationSettingsWindow?.close(); NSApp.terminate(nil) }
 }
 
 MainActor.assumeIsolated {
