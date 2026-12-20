@@ -5,6 +5,8 @@
 .vscode/
 *.swp
 *.swo
+xcuserdata/
+*.xcuserstate
 
 # Build and distribution artifacts
 .build/
@@ -49,5 +51,9 @@ DerivedData/
 *.provisionprofile
 *.local.json
 *.local.plist
+wrangler.toml
+wrangler.local.toml
+.wrangler/
+WebRTC.xcframework/
 /personal/
 /local/

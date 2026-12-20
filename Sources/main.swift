@@ -34,9 +34,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let captureResult = CaptureResultController()
     private let pinnedImages = PinnedImageManager()
     private let stickyNotes = StickyNotesManager()
+    private let displayControl = DisplayControlManager()
+    private var displayControlMenuSection: DisplayControlMenuSection?
     private var activationObserver: NSObjectProtocol?
     private var permissionAlertVisible = false
     private let logger = Logger(subsystem: "com.local.screenclip", category: "Capture")
+    #if SCREENCLIP_REMOTE
+    private var remoteControl: RemoteControlCoordinator?
+    #endif
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         installEditingMenu()
@@ -55,6 +60,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSApp.applicationIconImage = icon
         }
         let menu = NSMenu()
+        let displayMenuSection = DisplayControlMenuSection(manager: displayControl)
+        displayMenuSection.attachToTop(of: menu)
+        displayControlMenuSection = displayMenuSection
         captureMenuItems[.copy] = add(menu, "截图并复制", #selector(captureSingle))
         captureMenuItems[.scroll] = add(menu, "滚动截图 / 完成", #selector(captureLong))
         captureMenuItems[.translate] = add(menu, "截图翻译", #selector(captureTranslate))
@@ -74,6 +82,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         add(menu, "打开窗口", #selector(showHelp))
         add(menu, "快捷键…", #selector(showShortcuts))
         add(menu, "翻译设置…", #selector(showTranslationSettings))
+        #if SCREENCLIP_REMOTE
+        let remote = RemoteControlCoordinator()
+        remote.onInvokeHostAction = { [weak self] action in
+            self?.handleRemoteHostAction(action)
+        }
+        remote.onNoteInternalPasteboardWrite = { [weak self] in
+            self?.clipboardHistory.noteInternalPasteboardWrite(sourceApplicationID: self?.priorApplication?.bundleIdentifier ?? Bundle.main.bundleIdentifier)
+        }
+        remote.onShowToast = { [weak self] message in
+            self?.showToast(message)
+        }
+        remoteControl = remote
+        menu.addItem(remote.makeMenuItem())
+        #endif
         add(menu, "截图权限…", #selector(requestPermission))
         menu.addItem(.separator())
         add(menu, "退出截图助手", #selector(quit))
@@ -95,6 +117,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         TextRecognizer.warmUp()
         clipboardHistory.start()
         stickyNotes.restoreDesktopNotes()
+        displayControl.start()
+        #if SCREENCLIP_REMOTE
+        remoteControl?.startOnLaunch()
+        #endif
         if LoginItemLaunch.shouldShowWindow(for: NSAppleEventManager.shared().currentAppleEvent) {
             showHelp()
             if !shortcutsOK {
@@ -687,6 +713,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        #if SCREENCLIP_REMOTE
+        remoteControl?.shutdownOnAppTerminate()
+        #endif
+        displayControl.stop()
+        displayControlMenuSection?.hideHUD()
         selector.cancel()
         captureResult.close()
         pinnedImages.closeAll()
@@ -708,8 +739,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         return .terminateLater
     }
-    func applicationWillTerminate(_ notification: Notification) { stickyNotes.flush(); clipboardHistory.stop() }
-    @objc func quit() { selector.cancel(); captureResult.close(); pinnedImages.closeAll(); stickyNotes.closeAllPanelsOnly(); clipboardHistory.stop(); clipboardPaster.cancel(); clipboardWindow?.close(); session?.cancel(); translationOverlay?.close(); translationWindow?.close(); translationSettingsWindow?.close(); NSApp.terminate(nil) }
+    func applicationWillTerminate(_ notification: Notification) {
+        #if SCREENCLIP_REMOTE
+        remoteControl?.shutdownOnAppTerminate()
+        #endif
+        displayControl.stop()
+        displayControlMenuSection?.hideHUD()
+        stickyNotes.flush(); clipboardHistory.stop()
+    }
+    @objc func quit() {
+        #if SCREENCLIP_REMOTE
+        remoteControl?.shutdownOnAppTerminate()
+        #endif
+        displayControl.stop(); displayControlMenuSection?.hideHUD()
+        selector.cancel(); captureResult.close(); pinnedImages.closeAll(); stickyNotes.closeAllPanelsOnly(); clipboardHistory.stop(); clipboardPaster.cancel(); clipboardWindow?.close(); session?.cancel(); translationOverlay?.close(); translationWindow?.close(); translationSettingsWindow?.close(); NSApp.terminate(nil)
+    }
+
+    #if SCREENCLIP_REMOTE
+    private func handleRemoteHostAction(_ action: String) {
+        switch action {
+        case "screenclip_clipboard", "clipboard":
+            showClipboard()
+        case "sticky_notes", "screenclip_notes":
+            showStickyNotes()
+        case "capture", "screenclip_capture":
+            captureSingle()
+        case "translate", "screenclip_translate":
+            captureTranslate()
+        default:
+            break
+        }
+    }
+    #endif
 }
 
 MainActor.assumeIsolated {

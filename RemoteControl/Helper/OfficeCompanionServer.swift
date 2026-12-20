@@ -1,0 +1,2641 @@
+import Foundation
+import AppKit
+import ApplicationServices
+import CoreGraphics
+import CryptoKit
+import Network
+import Security
+import Darwin
+
+// MARK: - 网络地址探测（局域网 IPv4 + Tailscale 5G CGNAT 100.64.0.0/10）
+
+public enum CompanionNetworkHelper {
+    public static func detectLocalLANIPv4() -> String {
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else {
+            return "127.0.0.1"
+        }
+        defer { freeifaddrs(ifaddr) }
+
+        var preferred: String?
+        var fallback: String?
+        var ptr: UnsafeMutablePointer<ifaddrs>? = first
+        while let current = ptr {
+            let flags = Int32(current.pointee.ifa_flags)
+            let isUp = (flags & IFF_UP) != 0
+            let isLoopback = (flags & IFF_LOOPBACK) != 0
+            if isUp && !isLoopback,
+               let sa = current.pointee.ifa_addr,
+               sa.pointee.sa_family == UInt8(AF_INET) {
+                var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                if getnameinfo(sa, socklen_t(sa.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
+                    let ip = String(cString: host)
+                    let name = String(cString: current.pointee.ifa_name)
+                    if name == "en0" || name == "en1" {
+                        preferred = ip
+                        break
+                    } else if fallback == nil && !ip.hasPrefix("169.254.") && !isTailscaleCGNAT(ip) {
+                        fallback = ip
+                    }
+                }
+            }
+            ptr = current.pointee.ifa_next
+        }
+        return preferred ?? fallback ?? "127.0.0.1"
+    }
+
+    /// 探测 Tailscale 虚拟内网 IPv4（utun 接口上位于 100.64.0.0/10 网段的地址）
+    public static func detectTailscaleIPv4() -> String? {
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else {
+            return nil
+        }
+        defer { freeifaddrs(ifaddr) }
+
+        var ptr: UnsafeMutablePointer<ifaddrs>? = first
+        while let current = ptr {
+            let flags = Int32(current.pointee.ifa_flags)
+            let isUp = (flags & IFF_UP) != 0
+            let isLoopback = (flags & IFF_LOOPBACK) != 0
+            if isUp && !isLoopback,
+               let sa = current.pointee.ifa_addr,
+               sa.pointee.sa_family == UInt8(AF_INET) {
+                let name = String(cString: current.pointee.ifa_name)
+                if name.hasPrefix("utun") {
+                    var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                    if getnameinfo(sa, socklen_t(sa.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
+                        let ip = String(cString: host)
+                        if isTailscaleCGNAT(ip) {
+                            return ip
+                        }
+                    }
+                }
+            }
+            ptr = current.pointee.ifa_next
+        }
+        return nil
+    }
+
+    /// 判断 IPv4 是否位于 RFC 6598 Tailscale CGNAT 网段（100.64.0.0 - 100.127.255.255）
+    public static func isTailscaleCGNAT(_ ip: String) -> Bool {
+        let parts = ip.split(separator: ".").compactMap { Int($0) }
+        guard parts.count == 4 else { return false }
+        return parts[0] == 100 && (64...127).contains(parts[1])
+    }
+
+    /// 自动探测 en0/en1 非临时全局单播 IPv6（2xxx:/3xxx:，仅内存返回，绝不写入日志）
+    public static func detectPublicGlobalIPv6() -> String? {
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else {
+            return nil
+        }
+        defer { freeifaddrs(ifaddr) }
+
+        var preferredByIface: [(iface: String, ip: String)] = []
+        var fallbackByIface: [(iface: String, ip: String)] = []
+
+        var ptr: UnsafeMutablePointer<ifaddrs>? = first
+        while let current = ptr {
+            let flags = Int32(current.pointee.ifa_flags)
+            let isUp = (flags & IFF_UP) != 0
+            let isLoopback = (flags & IFF_LOOPBACK) != 0
+            let isPointToPoint = (flags & IFF_POINTOPOINT) != 0
+            if isUp && !isLoopback && !isPointToPoint,
+               let sa = current.pointee.ifa_addr,
+               sa.pointee.sa_family == UInt8(AF_INET6) {
+                let name = String(cString: current.pointee.ifa_name)
+                if !name.hasPrefix("utun") && !name.hasPrefix("awdl") && !name.hasPrefix("llw") && !name.hasPrefix("lo") {
+                    let sin6 = sa.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee }
+                    let firstByte = withUnsafeBytes(of: sin6.sin6_addr) { $0[0] }
+                    // 仅保留全球单播 2000::/3（2xxx: / 3xxx:），自动剔除 fe80: 链路本地与 fc/fd ULA
+                    if (firstByte & 0xE0) == 0x20 {
+                        var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                        if getnameinfo(sa, socklen_t(sa.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
+                            let rawIP = String(cString: host)
+                            let cleanIP = rawIP.split(separator: "%", maxSplits: 1).first.map(String.init) ?? rawIP
+                            if name == "en0" || name == "en1" {
+                                preferredByIface.append((name, cleanIP))
+                            } else {
+                                fallbackByIface.append((name, cleanIP))
+                            }
+                        }
+                    }
+                }
+            }
+            ptr = current.pointee.ifa_next
+        }
+
+        let candidates = !preferredByIface.isEmpty ? preferredByIface : fallbackByIface
+        guard !candidates.isEmpty else { return nil }
+        if candidates.count == 1 {
+            return candidates[0].ip
+        }
+
+        // 若网卡存在多条全局单播 IPv6（如 RFC 4941 隐私临时地址 + 稳定地址），优先筛选非 temporary / 非 deprecated 的稳定地址
+        let targetIface = candidates[0].iface
+        if let stable = pickNonTemporaryIPv6(interface: targetIface, candidates: candidates.filter { $0.iface == targetIface }.map(\.ip)) {
+            return stable
+        }
+        return candidates[0].ip
+    }
+
+    private static func pickNonTemporaryIPv6(interface: String, candidates: [String]) -> String? {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/sbin/ifconfig")
+        proc.arguments = [interface]
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = FileHandle.nullDevice
+        guard (try? proc.run()) != nil else { return nil }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+        guard let text = String(data: data, encoding: .utf8) else { return nil }
+
+        let candidateSet = Set(candidates.map { $0.lowercased() })
+        for line in text.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard trimmed.hasPrefix("inet6 ") else { continue }
+            let lower = trimmed.lowercased()
+            if lower.contains("temporary") || lower.contains("deprecated") || lower.contains("tentative") || lower.contains("duplicated") {
+                continue
+            }
+            let tokens = trimmed.split(separator: " ", omittingEmptySubsequences: true)
+            guard tokens.count >= 2 else { continue }
+            let addr = String(tokens[1]).split(separator: "%", maxSplits: 1).first.map(String.init) ?? String(tokens[1])
+            if candidateSet.contains(addr.lowercased()) {
+                return addr
+            }
+        }
+        return nil
+    }
+}
+
+// MARK: - AES-256-GCM 一次性挑战-响应锁屏解锁管理器（CryptoKit，严防重放与爆破）
+
+public enum UnlockDecryptOutcome {
+    case decrypted(String)
+    case invalidOrExpiredChallenge
+    case decryptionFailed
+    case rateLimited(retryAfterSeconds: Int)
+}
+
+public final class UnlockChallengeManager {
+    private struct Entry {
+        let id: String
+        let nonceData: Data
+        let createdAt: Date
+        let expiresAt: Date
+    }
+
+    private let maxChallenges: Int
+    private let challengeTTLSeconds: TimeInterval
+    private let maxFailedAttempts: Int
+    private let lockoutSeconds: TimeInterval
+
+    private let lock = NSLock()
+    private var challenges: [String: Entry] = [:]
+    private var failedAttempts: Int = 0
+    private var lockedUntil: Date? = nil
+
+    public init(
+        maxChallenges: Int = 8,
+        challengeTTLSeconds: TimeInterval = 30.0,
+        maxFailedAttempts: Int = 5,
+        lockoutSeconds: TimeInterval = 60.0
+    ) {
+        self.maxChallenges = max(1, maxChallenges)
+        self.challengeTTLSeconds = max(5.0, challengeTTLSeconds)
+        self.maxFailedAttempts = max(1, maxFailedAttempts)
+        self.lockoutSeconds = max(5.0, lockoutSeconds)
+    }
+
+    /// 签发一次性 32 字节随机挑战（内存上限 8 个，30s 自动过期）
+    public func issueChallenge(now: Date = Date()) -> CompanionUnlockChallengeResponse {
+        var nonceBytes = [UInt8](repeating: 0, count: 32)
+        _ = SecRandomCopyBytes(kSecRandomDefault, nonceBytes.count, &nonceBytes)
+        let nonceData = Data(nonceBytes)
+        let challengeId = UUID().uuidString
+        let entry = Entry(
+            id: challengeId,
+            nonceData: nonceData,
+            createdAt: now,
+            expiresAt: now.addingTimeInterval(challengeTTLSeconds)
+        )
+
+        lock.lock()
+        pruneExpiredLocked(now: now)
+        while challenges.count >= maxChallenges {
+            if let oldestKey = challenges.values.min(by: { $0.createdAt < $1.createdAt })?.id {
+                challenges.removeValue(forKey: oldestKey)
+            } else {
+                break
+            }
+        }
+        challenges[challengeId] = entry
+        lock.unlock()
+
+        return CompanionUnlockChallengeResponse(
+            ok: true,
+            challengeId: challengeId,
+            nonceBase64: nonceData.base64EncodedString(),
+            expiresInSeconds: Int(challengeTTLSeconds.rounded())
+        )
+    }
+
+    /// 单次消费挑战并使用与 iOS 端比特级一致的 SHA-256 + AES-256-GCM 契约解密密码
+    public func consumeAndDecrypt(
+        challengeId: String,
+        ciphertextBase64: String,
+        token: String,
+        now: Date = Date()
+    ) -> UnlockDecryptOutcome {
+        let trimmedId = challengeId.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        lock.lock()
+        pruneExpiredLocked(now: now)
+        if let until = lockedUntil {
+            if now < until {
+                let retry = max(1, Int(ceil(until.timeIntervalSince(now))))
+                lock.unlock()
+                return .rateLimited(retryAfterSeconds: retry)
+            } else {
+                lockedUntil = nil
+                failedAttempts = 0
+            }
+        }
+
+        // 单次消费立即删除，彻底防止重放攻击
+        let entry = challenges.removeValue(forKey: trimmedId)
+        guard let entry else {
+            let limited = recordFailureLocked(now: now)
+            lock.unlock()
+            if let retry = limited {
+                return .rateLimited(retryAfterSeconds: retry)
+            }
+            return .invalidOrExpiredChallenge
+        }
+        lock.unlock()
+
+        guard let cipherData = Data(base64Encoded: ciphertextBase64.trimmingCharacters(in: .whitespacesAndNewlines)),
+              !cipherData.isEmpty else {
+            let limited = recordFailure(now: now)
+            if let retry = limited {
+                return .rateLimited(retryAfterSeconds: retry)
+            }
+            return .decryptionFailed
+        }
+
+        do {
+            // 与 iOS 端严格一字不差的密钥派生与 AES-256-GCM 认证解密契约（双方统一 trim + uppercased）
+            let tokenTrimmed = token.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            var keyMaterial = Data("ScreenClipUnlockV1:".utf8)
+            keyMaterial.append(Data(tokenTrimmed.utf8))
+            keyMaterial.append(Data(":".utf8))
+            keyMaterial.append(entry.nonceData) // 32-byte decoded raw nonce
+            let key = SymmetricKey(data: SHA256.hash(data: keyMaterial))
+            let box = try AES.GCM.SealedBox(combined: cipherData)
+            let plainData = try AES.GCM.open(box, using: key, authenticating: Data(trimmedId.utf8))
+            guard let password = String(data: plainData, encoding: .utf8), !password.isEmpty else {
+                let limited = recordFailure(now: now)
+                if let retry = limited {
+                    return .rateLimited(retryAfterSeconds: retry)
+                }
+                return .decryptionFailed
+            }
+            return .decrypted(password)
+        } catch {
+            let limited = recordFailure(now: now)
+            if let retry = limited {
+                return .rateLimited(retryAfterSeconds: retry)
+            }
+            return .decryptionFailed
+        }
+    }
+
+    /// 记录实际解锁动作结果：成功清零失败计数，失败累加并在连续 5 次后限流 60 秒
+    public func recordUnlockOutcome(succeeded: Bool, now: Date = Date()) -> Int? {
+        lock.lock()
+        defer { lock.unlock() }
+        if succeeded {
+            failedAttempts = 0
+            lockedUntil = nil
+            return nil
+        }
+        return recordFailureLocked(now: now)
+    }
+
+    private func recordFailure(now: Date) -> Int? {
+        lock.lock()
+        defer { lock.unlock() }
+        return recordFailureLocked(now: now)
+    }
+
+    private func recordFailureLocked(now: Date) -> Int? {
+        failedAttempts += 1
+        if failedAttempts >= maxFailedAttempts {
+            lockedUntil = now.addingTimeInterval(lockoutSeconds)
+            return max(1, Int(ceil(lockoutSeconds)))
+        }
+        return nil
+    }
+
+    private func pruneExpiredLocked(now: Date) {
+        challenges = challenges.filter { $0.value.expiresAt > now }
+    }
+}
+
+// MARK: - 办公伴随运行时协调器（整合 Sunshine 托管 + 显示/DDC/黑幕 + 键鼠/切屏 + 本地语音）
+
+public final class OfficeCompanionController {
+    private let ddcController = Arm64DDCController()
+    private let displayController = DisplayModeController()
+    private let portraitVirtualController = PortraitVirtualDisplayController()
+    private let headlessVirtualController = HeadlessVirtualDisplayController()
+    private let powerHelper = LockAndPowerHelper()
+    private let inputInjector = InputInjector()
+    private let speechRecognizer = LocalSpeechRecognizer()
+    private let unlockManager = UnlockChallengeManager()
+    public let sunshineManager: SunshineManager
+
+    private let stateLock = NSLock()
+
+    private var displayPreset: String = "original"
+    private var ddcSupported: Bool = false
+    private var ddcDimmed: Bool = false
+    private var blackoutEnabled: Bool = false
+    private var currentBrightness: Int? = nil
+    private var simulatedVirtualPortrait: Bool = false
+    private var simulatedHeadlessVirtualActive: Bool = false
+    private var standbyModeEnabled: Bool = false
+    private var preventSystemSleepInStandby: Bool = false
+    private var lockAndSleepOnDisconnect: Bool = true
+    private var restoreStatePath: String?
+    private var standbyMode: StandbyModeKind = .off
+    private var isCleanedUp: Bool = false
+    private var activePrepared: Bool = false
+    private var hardwareActionsEnabled: Bool = true
+    private var hostName: String
+    private var resolutionBusy: Bool = false
+    private var resolutionWaiters: [CheckedContinuation<Void, Never>] = []
+    private var privacyBusy: Bool = false
+    private var privacyWaiters: [CheckedContinuation<Void, Never>] = []
+    private var wakeBusy: Bool = false
+    private var wakeWaiters: [CheckedContinuation<Void, Never>] = []
+    private var screenObserverToken: NSObjectProtocol?
+    private var displayLossTask: Task<Void, Never>?
+
+    // 上层回调（供 IPCClient 向主进程回报）
+    public var onInvokeHostAction: ((_ action: String, _ hotkeyId: String?) -> Bool)?
+    public var onSafePasteRequest: ((_ text: String) -> Bool)?
+    public var onStatusChanged: (() -> Void)?
+    /// 手机端主动调用 POST /api/session/disconnect 且非待命模式时触发优雅停服并还原显示
+    public var onClientRequestedDisconnect: (() -> Void)?
+    /// 仅用于无硬件测试模式注入模拟分辨率切换结果（默认 nil 不影响真实硬件模式）
+    public var simulatedResolutionHandler: ((_ preset: String, _ width: Int?, _ height: Int?) -> (switched: Bool, matched: Bool, width: Int, height: Int, cgError: Int32))?
+    /// 仅用于无硬件测试模式观测 /api/privacy 串行互斥与状态同步（默认 nil 不影响真实硬件模式）
+    public var simulatedPrivacyHandler: ((_ ddcDim: Bool?, _ blackout: Bool?) -> (ddcDimmed: Bool?, blackoutEnabled: Bool?))?
+    /// 仅用于单测覆盖锁屏判定（默认 nil，真实硬件读 CGSessionCopyCurrentDictionary）
+    public var simulatedScreenLocked: Bool? = nil
+    /// 仅用于单测覆盖在线物理显示器数（默认 nil，真实硬件枚举 CGGetOnlineDisplayList 并排除虚拟屏）
+    public var simulatedOnlinePhysicalDisplayCount: Int? = nil
+    /// Sunshine 就绪时探测的本地 TCP 端口（默认 47989；单测置 nil 跳过端口探测）
+    public var sunshineReadyTCPPort: UInt16? = 47989
+    /// 仅用于无硬件单测注入模拟解锁执行结果（接收明文密码并返回是否解锁成功；绝不记录密码）
+    public var simulatedUnlockExecutor: ((_ password: String) -> Bool)? = nil
+    /// 仅用于单测观测「退出远程还原后自动锁屏并熄屏」回调（真实硬件模式下为 nil 并直接调用 SACLockScreenImmediate + pmset）
+    public var onLockAndSleepExecuted: (() -> Void)? = nil
+    /// 仅用于无硬件单测注入 returnToStandby 的分辨率/DDC 还原结果（测试基线清理与失败保留负例）
+    public var simulatedRestoreOutcome: ((_ restoreStatePath: String?) -> (resolutionOK: Bool, ddcOK: Bool))? = nil
+
+    /// 暴露当前是否持有已捕获的内存显示基线（供单测验证 resetCapturedBaseline）
+    public var hasCapturedDisplayBaseline: Bool {
+        displayController.currentOriginalSpec != nil
+    }
+
+    public init(
+        sunshineManager: SunshineManager = SunshineManager(),
+        hostName: String = HelperConstants.defaultHostName,
+        hardwareActionsEnabled: Bool = true
+    ) {
+        self.sunshineManager = sunshineManager
+        self.hostName = hostName
+        self.hardwareActionsEnabled = hardwareActionsEnabled
+        if !hardwareActionsEnabled {
+            self.sunshineReadyTCPPort = nil
+        }
+
+        self.inputInjector.onInvokeHostAction = { [weak self] action, hotkeyId in
+            self?.onInvokeHostAction?(action, hotkeyId) ?? false
+        }
+        self.inputInjector.onSafePasteRequest = { [weak self] text in
+            self?.onSafePasteRequest?(text) ?? false
+        }
+        self.sunshineManager.onRunningStateChanged = { [weak self] _ in
+            self?.onStatusChanged?()
+        }
+    }
+
+    deinit {
+        removeScreenParametersObserver()
+        displayLossTask?.cancel()
+    }
+
+    public var isStandbyModeEnabled: Bool {
+        stateLock.withLock { standbyModeEnabled }
+    }
+
+    public var isHeadlessVirtualActive: Bool {
+        if hardwareActionsEnabled {
+            return headlessVirtualController.isActive
+        }
+        return stateLock.withLock { simulatedHeadlessVirtualActive }
+    }
+
+    /// 返回当前真实在线的物理显示器数量（已剔除本进程创建的虚拟屏 ID）
+    public func currentOnlinePhysicalDisplayCount() -> Int {
+        if let simCount = simulatedOnlinePhysicalDisplayCount {
+            return max(0, simCount)
+        }
+        guard hardwareActionsEnabled else {
+            return 1
+        }
+        var excluded: Set<CGDirectDisplayID> = []
+        if portraitVirtualController.isActive && portraitVirtualController.virtualDisplayID != kCGNullDirectDisplay {
+            excluded.insert(portraitVirtualController.virtualDisplayID)
+        }
+        if headlessVirtualController.isActive && headlessVirtualController.virtualDisplayID != kCGNullDirectDisplay {
+            excluded.insert(headlessVirtualController.virtualDisplayID)
+        }
+        return DisplayModeController.onlinePhysicalDisplaySummaries(excludingDisplayIDs: excluded).count
+    }
+
+    /// 动态更新零紫点待命、待命防系统休眠及退出自动锁屏熄屏开关
+    public func setStandbyOptions(
+        standbyModeEnabled: Bool,
+        preventSystemSleepInStandby: Bool,
+        lockAndSleepOnDisconnect: Bool? = nil
+    ) {
+        stateLock.withLock {
+            self.standbyModeEnabled = standbyModeEnabled
+            self.preventSystemSleepInStandby = preventSystemSleepInStandby
+            if let lockOnDisc = lockAndSleepOnDisconnect {
+                self.lockAndSleepOnDisconnect = lockOnDisc
+            }
+        }
+        if hardwareActionsEnabled {
+            if standbyModeEnabled && preventSystemSleepInStandby {
+                powerHelper.acquirePreventSystemSleep()
+            } else {
+                powerHelper.releasePreventSystemSleep()
+            }
+        }
+        onStatusChanged?()
+    }
+
+    public var isLockAndSleepOnDisconnectEnabled: Bool {
+        stateLock.withLock { lockAndSleepOnDisconnect }
+    }
+
+    /// 启动伴随运行态：
+    /// - 若处于零紫点轻量待命（standbyModeEnabled=true && enableSunshine=false）：仅监听 19450 + 可选防系统休眠，0 录屏、0 紫点、不改分辨率、不调亮度；
+    /// - 否则：记录原始基线（GREEN_LOCK-1）、无物理屏时自动挂起 16:9 虚拟横屏兜底、按需启动外部 Sunshine。
+    public func prepareSession(
+        enableSunshine: Bool,
+        defaultDDCDim: Bool = false,
+        defaultBlackout: Bool = false,
+        restoreStatePath: String? = nil,
+        standbyMode: StandbyModeKind = .off,
+        hostPID: Int32? = nil,
+        standbyModeEnabled: Bool = false,
+        preventSystemSleepInStandby: Bool = false,
+        lockAndSleepOnDisconnect: Bool = true
+    ) async -> (sunshineError: String?, screenLocked: Bool) {
+        if let hostPID, hostPID > 0 {
+            inputInjector.updateHostPID(hostPID)
+        }
+
+        stateLock.withLock {
+            self.restoreStatePath = restoreStatePath
+            self.standbyMode = standbyMode
+            self.standbyModeEnabled = standbyModeEnabled
+            self.preventSystemSleepInStandby = preventSystemSleepInStandby
+            self.lockAndSleepOnDisconnect = lockAndSleepOnDisconnect
+            self.isCleanedUp = false
+        }
+
+        installScreenParametersObserverIfNeeded()
+
+        // 零紫点轻量待命分支：绝不启动 Sunshine、不申请防息屏、不改分辨率、不调亮度
+        if standbyModeEnabled && !enableSunshine {
+            if hardwareActionsEnabled && preventSystemSleepInStandby {
+                powerHelper.acquirePreventSystemSleep()
+            } else if hardwareActionsEnabled {
+                powerHelper.releasePreventSystemSleep()
+            }
+            stateLock.withLock {
+                activePrepared = true
+            }
+            onStatusChanged?()
+            return (nil, false)
+        }
+
+        if hardwareActionsEnabled {
+            let isLocked = simulatedScreenLocked ?? LockAndPowerHelper.isScreenLocked()
+            if isLocked {
+                return (nil, true)
+            }
+            if standbyModeEnabled && preventSystemSleepInStandby {
+                powerHelper.acquirePreventSystemSleep()
+            }
+            LockAndPowerHelper.wakeDisplayIfNeeded()
+            powerHelper.acquirePreventDisplaySleep()
+
+            if currentOnlinePhysicalDisplayCount() == 0 {
+                _ = activateHeadlessVirtualFallbackIfNeeded(
+                    width: HelperConstants.defaultLandscapeLogicalWidth,
+                    height: HelperConstants.defaultLandscapeLogicalHeight
+                )
+            } else {
+                ensureDisplayBaselineCaptured()
+                if defaultDDCDim {
+                    await applyPrivacy(ddcDim: true, blackout: nil)
+                }
+            }
+            _ = defaultBlackout
+        } else if currentOnlinePhysicalDisplayCount() == 0 {
+            _ = activateHeadlessVirtualFallbackIfNeeded(
+                width: HelperConstants.defaultLandscapeLogicalWidth,
+                height: HelperConstants.defaultLandscapeLogicalHeight
+            )
+        }
+
+        var sunshineErr: String?
+        if enableSunshine {
+            do {
+                try sunshineManager.start()
+            } catch {
+                sunshineErr = error.localizedDescription
+            }
+        }
+
+        stateLock.withLock {
+            activePrepared = true
+        }
+
+        onStatusChanged?()
+        return (sunshineErr, false)
+    }
+
+    // MARK: - 一键唤醒秒连（POST /api/session/wake）与断开回归零紫点待命
+
+    private func acquireWakeTurn() async {
+        let acquiredImmediately = stateLock.withLock { () -> Bool in
+            if !wakeBusy {
+                wakeBusy = true
+                return true
+            }
+            return false
+        }
+        if acquiredImmediately { return }
+
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            let acquiredNow = stateLock.withLock { () -> Bool in
+                if !wakeBusy {
+                    wakeBusy = true
+                    return true
+                }
+                wakeWaiters.append(cont)
+                return false
+            }
+            if acquiredNow {
+                cont.resume()
+            }
+        }
+    }
+
+    private func releaseWakeTurn() {
+        let next = stateLock.withLock { () -> CheckedContinuation<Void, Never>? in
+            if !wakeWaiters.isEmpty {
+                return wakeWaiters.removeFirst()
+            }
+            wakeBusy = false
+            return nil
+        }
+        next?.resume()
+    }
+
+    /// 手机一键唤醒秒连：锁屏检测(423) -> 唤亮与防息屏 -> 无物理屏自动挂起虚拟横屏 -> 快照基线 -> 预切目标分辨率 -> 按需启动 Sunshine 并等待就绪(<=4.5s)
+    public func wakeSession(_ req: CompanionWakeRequest = CompanionWakeRequest()) async -> (ok: Bool, status: Int, body: [String: Any]) {
+        await acquireWakeTurn()
+        defer { releaseWakeTurn() }
+
+        let isLocked = simulatedScreenLocked ?? (hardwareActionsEnabled ? LockAndPowerHelper.isScreenLocked() : false)
+        if isLocked {
+            return (false, 423, [
+                "ok": false,
+                "error": HelperConstants.screenLockedErrorCode,
+                "message": HelperConstants.screenLockedMessage
+            ])
+        }
+
+        stateLock.withLock {
+            self.isCleanedUp = false
+        }
+        installScreenParametersObserverIfNeeded()
+
+        let alreadyRunning = sunshineManager.isRunning
+        if hardwareActionsEnabled {
+            LockAndPowerHelper.wakeDisplayIfNeeded()
+            powerHelper.acquirePreventDisplaySleep()
+        }
+
+        let targetDims = resolveTargetDimensions(for: req)
+        let physicalCount = currentOnlinePhysicalDisplayCount()
+        if physicalCount == 0 {
+            let activated = activateHeadlessVirtualFallbackIfNeeded(
+                width: targetDims.width,
+                height: targetDims.height
+            )
+            if !activated {
+                return (false, 500, [
+                    "ok": false,
+                    "error": "headless_virtual_display_failed",
+                    "message": "当前无在线物理显示器，且创建 16:9 虚拟横屏兜底失败"
+                ])
+            }
+        } else {
+            ensureDisplayBaselineCaptured()
+        }
+
+        // 若请求携带了预设或自定义宽高，先预切好目标分辨率（在启动 Sunshine 之前完成，免去二次重协商）
+        var appliedPresetName: String? = nil
+        if let rawPreset = req.preset?.trimmingCharacters(in: .whitespacesAndNewlines), !rawPreset.isEmpty {
+            let resReq = CompanionResolutionRequest(preset: rawPreset, width: req.width, height: req.height)
+            let resOutcome = await applyResolution(resReq)
+            if !resOutcome.ok {
+                return (false, resOutcome.status, resOutcome.body)
+            }
+            appliedPresetName = resOutcome.body["displayPreset"] as? String
+        } else if let w = req.width, let h = req.height {
+            let resReq = CompanionResolutionRequest(preset: "custom", width: w, height: h)
+            let resOutcome = await applyResolution(resReq)
+            if !resOutcome.ok {
+                return (false, resOutcome.status, resOutcome.body)
+            }
+            appliedPresetName = resOutcome.body["displayPreset"] as? String
+        }
+
+        var sunshineReady = alreadyRunning && sunshineManager.isReady
+        if !alreadyRunning {
+            guard sunshineManager.isInstalled else {
+                return (false, 503, [
+                    "ok": false,
+                    "error": "sunshine_not_installed",
+                    "message": SunshineManagerError.notInstalled(path: sunshineManager.executablePath).localizedDescription
+                ])
+            }
+            do {
+                sunshineReady = try await sunshineManager.startAndWaitUntilReady(
+                    timeoutSeconds: 4.5,
+                    tcpPortToProbe: sunshineReadyTCPPort
+                )
+            } catch {
+                return (false, 500, [
+                    "ok": false,
+                    "error": "sunshine_launch_failed",
+                    "message": error.localizedDescription
+                ])
+            }
+            if !sunshineManager.isRunning {
+                return (false, 503, [
+                    "ok": false,
+                    "error": "sunshine_not_ready",
+                    "message": "Sunshine 启动后意外退出，请检查录屏权限或日志"
+                ])
+            }
+        } else if let tcpPort = sunshineReadyTCPPort, !sunshineReady {
+            sunshineReady = SunshineManager.probeLocalTCPPortReachable(port: tcpPort, timeoutSeconds: 0.15)
+        }
+
+        if req.ddcDim == true && !isHeadlessVirtualActive {
+            _ = await applyPrivacy(ddcDim: true, blackout: nil)
+        }
+
+        let currentPreset = appliedPresetName ?? stateLock.withLock { self.displayPreset }
+        onStatusChanged?()
+        return (true, 200, [
+            "ok": true,
+            "alreadyRunning": alreadyRunning,
+            "sunshineRunning": sunshineManager.isRunning,
+            "sunshineReady": sunshineReady,
+            "standbyMode": isStandbyModeEnabled,
+            "headlessVirtualActive": isHeadlessVirtualActive,
+            "onlineDisplayCount": currentOnlinePhysicalDisplayCount(),
+            "displayPreset": currentPreset
+        ])
+    }
+
+    /// 断开回归零紫点待命：与 wakeSession 共享串行门控（防断开收尾与快速重连撞车），
+    /// 彻底停 Sunshine（熄灭紫点）、销毁临时虚拟屏、还原物理分辨率与纯亮度 DDC、释放防息屏断言，保持 Helper 轻量待命在线；
+    /// 仅在物理分辨率与纯亮度 DDC 均成功还原（或无需物理还原）时清理磁盘基线文件并重置内存基线；任一还原失败时严守 GREEN_LOCK-1 保留基线文件。
+    @discardableResult
+    public func returnToStandby(triggerLockAndSleepIfEnabled: Bool = false) async -> (restoredResolution: Bool, sunshineStopped: Bool) {
+        await acquireWakeTurn()
+        defer { releaseWakeTurn() }
+
+        displayLossTask?.cancel()
+        displayLossTask = nil
+
+        speechRecognizer.cancelActiveSession()
+        if hardwareActionsEnabled {
+            inputInjector.releaseAllPressedInputs()
+        }
+
+        let shouldLockAndSleep = triggerLockAndSleepIfEnabled && stateLock.withLock { lockAndSleepOnDisconnect }
+        stateLock.withLock {
+            simulatedVirtualPortrait = false
+            simulatedHeadlessVirtualActive = false
+            ddcDimmed = false
+            blackoutEnabled = false
+            displayPreset = "original"
+        }
+
+        // 无条件彻底终止托管 Sunshine，立即熄灭录屏紫点
+        sunshineManager.stop()
+
+        if !hardwareActionsEnabled {
+            let path = stateLock.withLock { self.restoreStatePath }
+            let outcome = simulatedRestoreOutcome?(path) ?? (resolutionOK: true, ddcOK: true)
+            if outcome.resolutionOK && outcome.ddcOK {
+                clearRestoreBaselineAfterFullRestore()
+            }
+            onStatusChanged?()
+            if shouldLockAndSleep {
+                await triggerPostRestoreLockAndSleep()
+            }
+            return (outcome.resolutionOK, !sunshineManager.isRunning)
+        }
+
+        if portraitVirtualController.isActive {
+            portraitVirtualController.deactivate()
+        }
+        if headlessVirtualController.isActive {
+            headlessVirtualController.deactivate()
+        }
+
+        var resolutionRestoredOK = true
+        var ddcRestoredOK = true
+        if currentOnlinePhysicalDisplayCount() > 0 {
+            let hadSwitchedResolution = displayController.hasSwitchedMode
+            resolutionRestoredOK = displayController.restoreOriginalMode()
+            if hadSwitchedResolution {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+            }
+            ddcController.invalidateCachedService()
+            let savedOrigBright = ddcController.savedBrightnessSnapshot
+            let ddcNeededRestore = ddcController.isDimmedState || (savedOrigBright != nil)
+            let restoredBright = ddcController.restoreOriginalBrightness()
+            ddcRestoredOK = ddcNeededRestore ? restoredBright : true
+            let refreshedBright = restoredBright
+                ? (ddcController.readBrightness()?.current ?? savedOrigBright)
+                : ddcController.readBrightness()?.current
+            stateLock.withLock {
+                if let refreshedBright {
+                    currentBrightness = refreshedBright
+                }
+            }
+        }
+
+        // 当且仅当分辨率与纯亮度 DDC 均成功还原（或无需物理还原）时，删除磁盘基线文件并重置内存基线缓存；
+        // 任一还原失败时严守 GREEN_LOCK-1 保留 remote-restore-state.json 供异常兜底
+        if resolutionRestoredOK && ddcRestoredOK {
+            clearRestoreBaselineAfterFullRestore()
+        }
+
+        // 仅释放防息屏断言；若用户开启了「待命期防系统休眠断网」，继续保持 PreventUserIdleSystemSleep
+        powerHelper.releasePreventDisplaySleep()
+        let keepSystemAwake = stateLock.withLock { standbyModeEnabled && preventSystemSleepInStandby }
+        if keepSystemAwake {
+            powerHelper.acquirePreventSystemSleep()
+        }
+
+        onStatusChanged?()
+
+        // 严格顺序：全部停流与分辨率/亮度回读还原完成后，延时 1.2s 让外接屏亮稳桌面，再仅锁屏交由系统自然息屏
+        if shouldLockAndSleep {
+            await triggerPostRestoreLockAndSleep()
+        }
+        return (resolutionRestoredOK, !sunshineManager.isRunning)
+    }
+
+    private func clearRestoreBaselineAfterFullRestore() {
+        let path = stateLock.withLock { self.restoreStatePath }
+        if let path, !path.isEmpty {
+            let fm = FileManager.default
+            if fm.fileExists(atPath: path) {
+                try? fm.removeItem(atPath: path)
+            }
+        }
+        displayController.resetCapturedBaseline()
+    }
+
+    private func triggerPostRestoreLockAndSleep() async {
+        if !hardwareActionsEnabled {
+            onLockAndSleepExecuted?()
+            return
+        }
+        // 方案 A：还原完成后延时 1.2s 让外接屏（如 1920x1080 @120Hz）DP 握手彻底亮稳，再仅触发原生锁屏，交由 macOS 自然渐暗息屏
+        try? await Task.sleep(nanoseconds: 1_200_000_000)
+        _ = LockAndPowerHelper.lockScreenImmediate()
+        onLockAndSleepExecuted?()
+    }
+
+    // MARK: - 免 root AES-256-GCM 锁屏加密解锁（GET /api/unlock/challenge & POST /api/session/unlock）
+
+    public func issueUnlockChallenge() -> CompanionUnlockChallengeResponse {
+        unlockManager.issueChallenge()
+    }
+
+    public func performEncryptedUnlock(
+        challengeId: String,
+        ciphertextBase64: String,
+        token: String
+    ) async -> (ok: Bool, status: Int, body: [String: Any], retryAfter: Int?) {
+        let decrypted = unlockManager.consumeAndDecrypt(
+            challengeId: challengeId,
+            ciphertextBase64: ciphertextBase64,
+            token: token
+        )
+
+        var password: String
+        switch decrypted {
+        case .rateLimited(let retryAfter):
+            return (
+                false,
+                429,
+                [
+                    "ok": false,
+                    "unlocked": false,
+                    "error": "unlock_rate_limited",
+                    "retryAfterSeconds": retryAfter,
+                    "message": "解锁失败次数过多，请 \(retryAfter) 秒后再试"
+                ],
+                retryAfter
+            )
+        case .invalidOrExpiredChallenge:
+            return (
+                false,
+                400,
+                [
+                    "ok": false,
+                    "unlocked": false,
+                    "error": "invalid_or_expired_challenge",
+                    "message": "解锁挑战已失效或已使用，请重试"
+                ],
+                nil
+            )
+        case .decryptionFailed:
+            return (
+                false,
+                403,
+                [
+                    "ok": false,
+                    "unlocked": false,
+                    "error": "decrypt_failed",
+                    "message": "解锁密文校验失败，请确认配对码一致"
+                ],
+                nil
+            )
+        case .decrypted(let pw):
+            password = pw
+        }
+
+        defer { password = "" }
+
+        let currentlyLocked = simulatedScreenLocked ?? (hardwareActionsEnabled ? LockAndPowerHelper.isScreenLocked() : false)
+        if !currentlyLocked {
+            _ = unlockManager.recordUnlockOutcome(succeeded: true)
+            return (true, 200, ["ok": true, "unlocked": true, "alreadyUnlocked": true], nil)
+        }
+
+        let unlocked: Bool
+        if let simExec = simulatedUnlockExecutor {
+            unlocked = simExec(password)
+            if unlocked {
+                simulatedScreenLocked = false
+            }
+        } else if hardwareActionsEnabled {
+            let pwCopy = password
+            unlocked = await withCheckedContinuation { cont in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    var ephemeral = pwCopy
+                    let ok = LockAndPowerHelper.performHardwareScreenUnlock(password: ephemeral, maxWaitSeconds: 3.0)
+                    ephemeral = ""
+                    cont.resume(returning: ok)
+                }
+            }
+        } else {
+            unlocked = KeyCodeMapper.mapString(password) != nil
+        }
+
+        if unlocked {
+            _ = unlockManager.recordUnlockOutcome(succeeded: true)
+            onStatusChanged?()
+            return (true, 200, ["ok": true, "unlocked": true, "alreadyUnlocked": false], nil)
+        }
+
+        if let retryAfter = unlockManager.recordUnlockOutcome(succeeded: false) {
+            return (
+                false,
+                429,
+                [
+                    "ok": false,
+                    "unlocked": false,
+                    "error": "unlock_rate_limited",
+                    "retryAfterSeconds": retryAfter,
+                    "message": "解锁失败次数过多，请 \(retryAfter) 秒后再试"
+                ],
+                retryAfter
+            )
+        }
+
+        return (
+            false,
+            403,
+            [
+                "ok": false,
+                "unlocked": false,
+                "error": "unlock_failed",
+                "message": "解锁未生效，请核对开机密码或检查 Mac 辅助功能权限"
+            ],
+            nil
+        )
+    }
+
+    // MARK: - 显示器切信号源掉线自动兜底（去抖 450ms 二次确认 -> 挂起 16:9 虚拟横屏 + 重启 Sunshine）
+
+    private func installScreenParametersObserverIfNeeded() {
+        let alreadyInstalled = stateLock.withLock { screenObserverToken != nil }
+        guard !alreadyInstalled else { return }
+        let token = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.handleDisplayConfigurationChanged()
+        }
+        stateLock.withLock {
+            if screenObserverToken == nil {
+                screenObserverToken = token
+            } else {
+                NotificationCenter.default.removeObserver(token)
+            }
+        }
+    }
+
+    private func removeScreenParametersObserver() {
+        let token = stateLock.withLock { () -> NSObjectProtocol? in
+            let t = screenObserverToken
+            screenObserverToken = nil
+            return t
+        }
+        if let token {
+            NotificationCenter.default.removeObserver(token)
+        }
+    }
+
+    /// 监听到屏幕拓扑变更时触发：远控活跃期间若物理屏掉线导致在线物理屏归零（450ms 二次确认），自动挂起 16:9 虚拟横屏并重启 Sunshine 不断流
+    public func handleDisplayConfigurationChanged(debounceNanoseconds: UInt64 = 450_000_000) {
+        let shouldMonitor = sunshineManager.isRunning && !isHeadlessVirtualActive && !portraitVirtualController.isActive
+        guard shouldMonitor else { return }
+
+        stateLock.withLock {
+            displayLossTask?.cancel()
+            displayLossTask = Task { [weak self] in
+                if debounceNanoseconds > 0 {
+                    try? await Task.sleep(nanoseconds: debounceNanoseconds)
+                }
+                guard let self, !Task.isCancelled else { return }
+                await self.confirmDisplayLossAndActivateHeadlessFallback()
+            }
+        }
+    }
+
+    private func confirmDisplayLossAndActivateHeadlessFallback() async {
+        guard sunshineManager.isRunning, !isHeadlessVirtualActive, !portraitVirtualController.isActive else {
+            return
+        }
+        guard currentOnlinePhysicalDisplayCount() == 0 else {
+            return
+        }
+
+        let currentPreset = stateLock.withLock { displayPreset }
+        let fallbackDims: (width: Int, height: Int) = {
+            if currentPreset == "portrait_1680" {
+                return (HelperConstants.defaultPortraitLogicalWidth, HelperConstants.defaultPortraitLogicalHeight)
+            }
+            if currentPreset == "landscape_1152" {
+                return (HelperConstants.defaultLandscapeLogicalWidth, HelperConstants.defaultLandscapeLogicalHeight)
+            }
+            return (1920, 1080)
+        }()
+
+        let activated = activateHeadlessVirtualFallbackIfNeeded(
+            width: fallbackDims.width,
+            height: fallbackDims.height
+        )
+        guard activated else { return }
+
+        _ = await sunshineManager.restartAndWaitUntilReady(
+            timeoutSeconds: 3.5,
+            tcpPortToProbe: sunshineReadyTCPPort
+        )
+        onStatusChanged?()
+    }
+
+    @discardableResult
+    private func activateHeadlessVirtualFallbackIfNeeded(width: Int, height: Int) -> Bool {
+        if !hardwareActionsEnabled {
+            stateLock.withLock {
+                simulatedHeadlessVirtualActive = true
+                ddcDimmed = false
+            }
+            return true
+        }
+        if headlessVirtualController.isActive {
+            _ = headlessVirtualController.switchMode(width: width, height: height)
+            inputInjector.updateTargetDisplay(headlessVirtualController.virtualDisplayID)
+            return true
+        }
+        guard HeadlessVirtualDisplayController.isSupported else {
+            return false
+        }
+        do {
+            let vID = try headlessVirtualController.activate(
+                width: width,
+                height: height,
+                refreshRate: HelperConstants.defaultLandscapeRefreshRate
+            )
+            inputInjector.updateTargetDisplay(vID)
+            stateLock.withLock {
+                ddcDimmed = false
+            }
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private func resolveTargetDimensions(for req: CompanionWakeRequest) -> (width: Int, height: Int) {
+        let preset = req.preset?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        switch preset {
+        case "landscape_1152":
+            return (HelperConstants.defaultLandscapeLogicalWidth, HelperConstants.defaultLandscapeLogicalHeight)
+        case "portrait_1680":
+            return (HelperConstants.defaultPortraitLogicalWidth, HelperConstants.defaultPortraitLogicalHeight)
+        case "custom":
+            if let valid = CompanionResolutionOption.validated(width: req.width, height: req.height) {
+                return (valid.width, valid.height)
+            }
+        default:
+            if let valid = CompanionResolutionOption.validated(width: req.width, height: req.height) {
+                return (valid.width, valid.height)
+            }
+        }
+        return (HelperConstants.defaultLandscapeLogicalWidth, HelperConstants.defaultLandscapeLogicalHeight)
+    }
+
+    /// 首次快照原始工作显示模式与纯亮度（VCP 0x10）基线（严守 GREEN_LOCK-1：已存在文件绝不覆写，绝不写入 0x12/0x16/0x18/0x1A）
+    private func ensureDisplayBaselineCaptured() {
+        if !hardwareActionsEnabled {
+            let (path, standby) = stateLock.withLock { (self.restoreStatePath, self.standbyMode) }
+            if let path, !path.isEmpty, !isHeadlessVirtualActive, currentOnlinePhysicalDisplayCount() > 0 {
+                _ = displayController.captureSyntheticBaselineIfNeeded(
+                    restoreStatePath: path,
+                    standbyMode: standby
+                )
+            }
+            return
+        }
+        guard !headlessVirtualController.isActive else { return }
+        guard currentOnlinePhysicalDisplayCount() > 0 else { return }
+        let primaryID = DisplayModeController.primaryDisplayID()
+        inputInjector.updateTargetDisplay(primaryID)
+
+        let probe = ddcController.probeSupport()
+        let snapshot = probe.supported
+            ? ddcController.snapshotOriginalLevelsIfNeeded()
+            : (supported: false, brightness: nil, contrast: nil, redGain: nil, greenGain: nil, blueGain: nil)
+
+        let (path, standby) = stateLock.withLock { () -> (String?, StandbyModeKind) in
+            self.ddcSupported = probe.supported
+            if let cur = probe.currentBrightness {
+                self.currentBrightness = cur
+            }
+            return (self.restoreStatePath, self.standbyMode)
+        }
+
+        let safeOriginalBrightness: Int? = {
+            if let b = snapshot.brightness, b > 0 { return b }
+            if let cur = probe.currentBrightness, cur > 0 { return cur }
+            return nil
+        }()
+
+        _ = displayController.captureOriginalModeIfNeeded(
+            for: primaryID,
+            restoreStatePath: path,
+            originalDDCBrightness: safeOriginalBrightness,
+            originalDDCContrast: nil,
+            originalDDCRedGain: nil,
+            originalDDCGreenGain: nil,
+            originalDDCBlueGain: nil,
+            standbyMode: standby
+        )
+    }
+
+    // MARK: - 状态快照（严格对齐 GET /api/status）
+
+    public func currentStatusResponse() -> CompanionStatusResponse {
+        let (preset, dimmed, blackout, bright, name, standby) = stateLock.withLock {
+            (displayPreset, ddcDimmed, blackoutEnabled, currentBrightness, hostName, standbyModeEnabled)
+        }
+
+        let isLocked = simulatedScreenLocked ?? (hardwareActionsEnabled ? LockAndPowerHelper.isScreenLocked() : false)
+        let unlockCap = AXIsProcessTrusted() || CGPreflightPostEventAccess()
+        let ipv6 = CompanionNetworkHelper.detectPublicGlobalIPv6()
+
+        return CompanionStatusResponse(
+            ok: true,
+            sunshineRunning: sunshineManager.isRunning,
+            sunshineInstalled: sunshineManager.isInstalled,
+            sunshinePermissionMissing: sunshineManager.screenCapturePermissionMissing,
+            accessibilityGranted: AXIsProcessTrusted(),
+            speechAvailable: LocalSpeechRecognizer.isSupported,
+            displayPreset: preset,
+            ddcDimmed: dimmed,
+            blackoutEnabled: blackout,
+            brightness: bright,
+            virtualPortrait: portraitVirtualController.isActive,
+            cursorHiddenInStream: sunshineManager.supportsCursorSuppression,
+            standbyMode: standby,
+            headlessVirtualActive: isHeadlessVirtualActive,
+            onlineDisplayCount: currentOnlinePhysicalDisplayCount(),
+            screenLocked: isLocked,
+            unlockSupported: unlockCap,
+            publicIPv6: ipv6,
+            resolutions: CompanionResolutionOption.whitelistLabels,
+            hostName: name
+        )
+    }
+
+    public func currentDisplayDimensions() -> (width: Int, height: Int, ddcSupported: Bool) {
+        let targetID: CGDirectDisplayID
+        if portraitVirtualController.isActive {
+            targetID = portraitVirtualController.virtualDisplayID
+        } else if headlessVirtualController.isActive {
+            targetID = headlessVirtualController.virtualDisplayID
+        } else {
+            targetID = displayController.currentOriginalDisplayID
+        }
+        let mode = CGDisplayCopyDisplayMode(targetID)
+        let ddcSup = stateLock.withLock { ddcSupported }
+        return (mode?.width ?? 0, mode?.height ?? 0, ddcSup)
+    }
+
+    /// 当前已激活的虚拟显示器 DisplayID（优先竖屏虚拟屏，其次无头虚拟横屏；未激活时返回 0，仅数字 ID 用于脱敏诊断日志）
+    public var activeVirtualDisplayID: CGDirectDisplayID {
+        if portraitVirtualController.isActive {
+            return portraitVirtualController.virtualDisplayID
+        }
+        if headlessVirtualController.isActive {
+            return headlessVirtualController.virtualDisplayID
+        }
+        return 0
+    }
+
+    // MARK: - 1. 分辨率与虚拟竖屏切换（POST /api/resolution，严格 FIFO 串行防竞态 + 回读核实绝不假报 200）
+
+    private func acquireResolutionTurn() async {
+        let acquiredImmediately = stateLock.withLock { () -> Bool in
+            if !resolutionBusy {
+                resolutionBusy = true
+                return true
+            }
+            return false
+        }
+        if acquiredImmediately { return }
+
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            let acquiredNow = stateLock.withLock { () -> Bool in
+                if !resolutionBusy {
+                    resolutionBusy = true
+                    return true
+                }
+                resolutionWaiters.append(cont)
+                return false
+            }
+            if acquiredNow {
+                cont.resume()
+            }
+        }
+    }
+
+    private func releaseResolutionTurn() {
+        let next = stateLock.withLock { () -> CheckedContinuation<Void, Never>? in
+            if !resolutionWaiters.isEmpty {
+                return resolutionWaiters.removeFirst()
+            }
+            resolutionBusy = false
+            return nil
+        }
+        next?.resume()
+    }
+
+    public func applyResolution(_ req: CompanionResolutionRequest) async -> (ok: Bool, status: Int, body: [String: Any]) {
+        await acquireResolutionTurn()
+        defer { releaseResolutionTurn() }
+        return await performApplyResolutionSerialized(req)
+    }
+
+    private func performApplyResolutionSerialized(_ req: CompanionResolutionRequest) async -> (ok: Bool, status: Int, body: [String: Any]) {
+        let preset = req.preset.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        if !hardwareActionsEnabled {
+            let wasVirtualPortrait = stateLock.withLock { self.simulatedVirtualPortrait }
+            var targetWidth: Int? = req.width
+            var targetHeight: Int? = req.height
+            var resolvedPresetName = preset
+            switch preset {
+            case "landscape_1152":
+                targetWidth = HelperConstants.defaultLandscapeLogicalWidth
+                targetHeight = HelperConstants.defaultLandscapeLogicalHeight
+            case "portrait_1680":
+                targetWidth = HelperConstants.defaultPortraitLogicalWidth
+                targetHeight = HelperConstants.defaultPortraitLogicalHeight
+            case "virtual_portrait":
+                targetWidth = HelperConstants.portraitVirtualLogicalWidth
+                targetHeight = HelperConstants.portraitVirtualLogicalHeight
+            case "restore":
+                resolvedPresetName = "original"
+            case "custom":
+                guard let valid = CompanionResolutionOption.validated(width: req.width, height: req.height) else {
+                    return (false, 400, ["ok": false, "error": "invalid_resolution", "message": "分辨率不在受支持的 16:9 白名单内", "switched": false, "sunshineRestarted": false])
+                }
+                targetWidth = valid.width
+                targetHeight = valid.height
+                resolvedPresetName = valid.label
+            default:
+                return (false, 400, ["ok": false, "error": "invalid_preset", "message": "不支持的分辨率预设：\(req.preset)", "switched": false, "sunshineRestarted": false])
+            }
+
+            let nextVirtualPortrait = (preset == "virtual_portrait")
+            if let sim = simulatedResolutionHandler {
+                let r = sim(preset, targetWidth, targetHeight)
+                let isPhysicalTarget = (preset == "landscape_1152" || preset == "portrait_1680" || preset == "custom")
+                if isPhysicalTarget && !r.switched && !r.matched {
+                    return (false, 500, [
+                        "ok": false,
+                        "error": "display_mode_switch_failed",
+                        "message": "Mac 分辨率切换未生效（当前仍为 \(r.width)x\(r.height)，cgError=\(r.cgError)）",
+                        "width": r.width,
+                        "height": r.height,
+                        "switched": false,
+                        "sunshineRestarted": false
+                    ])
+                }
+                stateLock.withLock {
+                    displayPreset = resolvedPresetName
+                    simulatedVirtualPortrait = nextVirtualPortrait
+                }
+                var sunshineRestarted = false
+                if wasVirtualPortrait != nextVirtualPortrait && sunshineManager.isRunning {
+                    sunshineRestarted = await sunshineManager.restartAndWaitUntilReady(timeoutSeconds: 2.5)
+                }
+                return (true, 200, [
+                    "ok": true,
+                    "displayPreset": resolvedPresetName,
+                    "width": r.width,
+                    "height": r.height,
+                    "switched": r.switched,
+                    "virtualPortrait": nextVirtualPortrait,
+                    "sunshineRestarted": sunshineRestarted
+                ])
+            }
+
+            stateLock.withLock {
+                displayPreset = resolvedPresetName
+                simulatedVirtualPortrait = nextVirtualPortrait
+            }
+            var sunshineRestarted = false
+            if wasVirtualPortrait != nextVirtualPortrait && sunshineManager.isRunning {
+                sunshineRestarted = await sunshineManager.restartAndWaitUntilReady(timeoutSeconds: 2.5)
+            }
+            return (true, 200, [
+                "ok": true,
+                "displayPreset": resolvedPresetName,
+                "width": targetWidth ?? 0,
+                "height": targetHeight ?? 0,
+                "switched": true,
+                "virtualPortrait": nextVirtualPortrait,
+                "headlessVirtualActive": isHeadlessVirtualActive,
+                "sunshineRestarted": sunshineRestarted
+            ])
+        }
+
+        // 虚拟横屏兜底激活期间：直接切换虚拟横屏 16:9 HiDPI 模式，绝不触碰物理屏或物理 DDC
+        if headlessVirtualController.isActive {
+            let target: (width: Int, height: Int, presetName: String)
+            switch preset {
+            case "landscape_1152":
+                target = (HelperConstants.defaultLandscapeLogicalWidth, HelperConstants.defaultLandscapeLogicalHeight, "landscape_1152")
+            case "portrait_1680":
+                target = (HelperConstants.defaultPortraitLogicalWidth, HelperConstants.defaultPortraitLogicalHeight, "portrait_1680")
+            case "custom":
+                guard let valid = CompanionResolutionOption.validated(width: req.width, height: req.height) else {
+                    return (false, 400, ["ok": false, "error": "invalid_resolution", "message": "分辨率不在受支持的 16:9 白名单内", "switched": false, "sunshineRestarted": false])
+                }
+                target = (valid.width, valid.height, valid.label)
+            case "restore":
+                if currentOnlinePhysicalDisplayCount() > 0 {
+                    headlessVirtualController.deactivate()
+                    let restored = displayController.restoreOriginalMode()
+                    inputInjector.updateTargetDisplay(displayController.currentOriginalDisplayID)
+                    var restarted = false
+                    if sunshineManager.isRunning {
+                        restarted = await sunshineManager.restartAndWaitUntilReady(timeoutSeconds: 3.5, tcpPortToProbe: sunshineReadyTCPPort)
+                    }
+                    stateLock.withLock { displayPreset = "original" }
+                    let dims = currentDisplayDimensions()
+                    onStatusChanged?()
+                    return (true, 200, [
+                        "ok": true,
+                        "displayPreset": "original",
+                        "width": dims.width,
+                        "height": dims.height,
+                        "switched": restored,
+                        "virtualPortrait": false,
+                        "headlessVirtualActive": false,
+                        "sunshineRestarted": restarted
+                    ])
+                }
+                target = (1920, 1080, "1920x1080")
+            case "virtual_portrait":
+                return (false, 409, [
+                    "ok": false,
+                    "error": "headless_virtual_active",
+                    "message": "当前处于无外接物理屏的 16:9 虚拟横屏兜底模式，暂不支持同时叠加竖屏镜像",
+                    "switched": false,
+                    "sunshineRestarted": false
+                ])
+            default:
+                return (false, 400, ["ok": false, "error": "invalid_preset", "message": "不支持的分辨率预设：\(req.preset)", "switched": false, "sunshineRestarted": false])
+            }
+
+            let switchedVirtual = headlessVirtualController.switchMode(
+                width: target.width,
+                height: target.height,
+                refreshRate: HelperConstants.defaultLandscapeRefreshRate
+            )
+            inputInjector.updateTargetDisplay(headlessVirtualController.virtualDisplayID)
+            guard switchedVirtual else {
+                let liveDims = currentDisplayDimensions()
+                return (false, 500, [
+                    "ok": false,
+                    "error": "virtual_display_mode_switch_failed",
+                    "message": "无头虚拟横屏切换至 \(target.width)x\(target.height) 失败（当前 \(liveDims.width)x\(liveDims.height)）",
+                    "width": liveDims.width,
+                    "height": liveDims.height,
+                    "switched": false,
+                    "headlessVirtualActive": true,
+                    "sunshineRestarted": false
+                ])
+            }
+            stateLock.withLock {
+                displayPreset = target.presetName
+            }
+            let dims = currentDisplayDimensions()
+            onStatusChanged?()
+            return (true, 200, [
+                "ok": true,
+                "displayPreset": target.presetName,
+                "width": dims.width,
+                "height": dims.height,
+                "switched": true,
+                "virtualPortrait": false,
+                "headlessVirtualActive": true,
+                "sunshineRestarted": false
+            ])
+        }
+
+        ensureDisplayBaselineCaptured()
+        let physicalID = displayController.currentOriginalDisplayID
+        let wasVirtualPortrait = portraitVirtualController.isActive
+
+        var switchedPhysical = false
+        var matchedTarget = false
+        var lastCGError: Int32 = 0
+        var expectedTargets: [(width: Int, height: Int)] = []
+        var nextPresetName = preset
+
+        switch preset {
+        case "landscape_1152":
+            if portraitVirtualController.isActive {
+                portraitVirtualController.deactivate()
+            }
+            let tw = HelperConstants.defaultLandscapeLogicalWidth
+            let th = HelperConstants.defaultLandscapeLogicalHeight
+            expectedTargets = [(tw, th)]
+            switch displayController.switchToLandscapeHiDPIDetailed(
+                width: tw,
+                height: th,
+                refreshRate: HelperConstants.defaultLandscapeRefreshRate
+            ) {
+            case .switched:
+                switchedPhysical = true
+                matchedTarget = true
+            case .alreadyMatched:
+                switchedPhysical = false
+                matchedTarget = true
+            case .failed(let code):
+                switchedPhysical = false
+                matchedTarget = false
+                lastCGError = code
+            }
+            inputInjector.updateTargetDisplay(physicalID)
+
+        case "portrait_1680":
+            if portraitVirtualController.isActive {
+                portraitVirtualController.deactivate()
+            }
+            let fallbacks: [(Int, Int)] = [(1680, 945), (1536, 864), (1440, 810), (1152, 648)]
+            expectedTargets = fallbacks
+            for cand in fallbacks {
+                switch displayController.switchToLandscapeHiDPIDetailed(
+                    width: cand.0,
+                    height: cand.1,
+                    refreshRate: HelperConstants.defaultLandscapeRefreshRate
+                ) {
+                case .switched:
+                    switchedPhysical = true
+                    matchedTarget = true
+                case .alreadyMatched:
+                    switchedPhysical = false
+                    matchedTarget = true
+                case .failed(let code):
+                    lastCGError = code
+                }
+                if matchedTarget {
+                    break
+                }
+            }
+            inputInjector.updateTargetDisplay(physicalID)
+
+        case "virtual_portrait":
+            guard PortraitVirtualDisplayController.isSupported else {
+                return (false, 501, ["ok": false, "error": "virtual_portrait_unsupported", "message": "当前系统不支持 540×1170 虚拟竖屏", "switched": false])
+            }
+            do {
+                let vID = try portraitVirtualController.activate(mirroring: physicalID)
+                inputInjector.updateTargetDisplay(vID)
+                switchedPhysical = true
+                matchedTarget = true
+            } catch {
+                return (false, 500, ["ok": false, "error": "virtual_portrait_failed", "message": error.localizedDescription, "switched": false])
+            }
+
+        case "custom":
+            guard let valid = CompanionResolutionOption.validated(width: req.width, height: req.height) else {
+                return (false, 400, ["ok": false, "error": "invalid_resolution", "message": "分辨率不在受支持的 16:9 白名单内", "switched": false])
+            }
+            if portraitVirtualController.isActive {
+                portraitVirtualController.deactivate()
+            }
+            expectedTargets = [(valid.width, valid.height)]
+            switch displayController.switchToLandscapeHiDPIDetailed(
+                width: valid.width,
+                height: valid.height,
+                refreshRate: HelperConstants.defaultLandscapeRefreshRate
+            ) {
+            case .switched:
+                switchedPhysical = true
+                matchedTarget = true
+            case .alreadyMatched:
+                switchedPhysical = false
+                matchedTarget = true
+            case .failed(let code):
+                switchedPhysical = false
+                matchedTarget = false
+                lastCGError = code
+            }
+            inputInjector.updateTargetDisplay(physicalID)
+            nextPresetName = valid.label
+
+        case "restore":
+            if portraitVirtualController.isActive {
+                portraitVirtualController.deactivate()
+            }
+            let restored = displayController.restoreOriginalMode()
+            switchedPhysical = restored
+            matchedTarget = restored
+            if !restored {
+                lastCGError = displayController.lastApplyErrorCode
+            }
+            inputInjector.updateTargetDisplay(physicalID)
+            nextPresetName = "original"
+
+        default:
+            return (false, 400, ["ok": false, "error": "invalid_preset", "message": "不支持的分辨率预设：\(req.preset)", "switched": false])
+        }
+
+        // 若物理切换失败，且当前实际逻辑宽高也不等于任何目标宽高，绝不假报 200！
+        let isPhysicalModeSwitch = (preset == "landscape_1152" || preset == "portrait_1680" || preset == "custom")
+        if isPhysicalModeSwitch && !switchedPhysical && !matchedTarget {
+            let liveDims = currentDisplayDimensions()
+            let actuallyMatched = expectedTargets.contains { $0.width == liveDims.width && $0.height == liveDims.height }
+            if !actuallyMatched {
+                let errCode = lastCGError != 0 ? lastCGError : displayController.lastApplyErrorCode
+                return (false, 500, [
+                    "ok": false,
+                    "error": "display_mode_switch_failed",
+                    "message": "Mac 分辨率切换未生效（当前仍为 \(liveDims.width)x\(liveDims.height)，cgError=\(errCode)）",
+                    "width": liveDims.width,
+                    "height": liveDims.height,
+                    "switched": false,
+                    "sunshineRestarted": false
+                ])
+            }
+        }
+
+        if switchedPhysical {
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            let shouldKeepDim = stateLock.withLock { self.ddcDimmed && self.ddcSupported }
+            if shouldKeepDim {
+                ddcController.invalidateCachedService()
+                let dimRes = ddcController.dimToZeroVerified()
+                stateLock.withLock {
+                    self.ddcDimmed = dimRes.ok
+                    if dimRes.ok {
+                        self.currentBrightness = 0
+                    }
+                }
+            }
+        }
+
+        // 虚拟竖屏创建或销毁后，Sunshine macOS 必须重启以重新枚举并绑定新的主显示器（避免旧 AVCaptureSession 冻结）
+        let nowVirtualPortrait = portraitVirtualController.isActive
+        let virtualDisplayToggled = (preset == "virtual_portrait" && nowVirtualPortrait)
+            || (wasVirtualPortrait && !nowVirtualPortrait)
+        var sunshineRestarted = false
+        if virtualDisplayToggled && sunshineManager.isRunning {
+            sunshineRestarted = await sunshineManager.restartAndWaitUntilReady(timeoutSeconds: 3.5)
+        }
+
+        stateLock.withLock {
+            displayPreset = nextPresetName
+        }
+
+        let dims = currentDisplayDimensions()
+        onStatusChanged?()
+        return (true, 200, [
+            "ok": true,
+            "displayPreset": nextPresetName,
+            "width": dims.width,
+            "height": dims.height,
+            "switched": switchedPhysical,
+            "virtualPortrait": nowVirtualPortrait,
+            "sunshineRestarted": sunshineRestarted
+        ])
+    }
+
+    // MARK: - 2. 隐私控制：纯亮度单通道 DDC（VCP 0x10）与最高护屏黑幕独立开关（严格 FIFO 串行防并发竞态）
+
+    private func acquirePrivacyTurn() async {
+        let acquiredImmediately = stateLock.withLock { () -> Bool in
+            if !privacyBusy {
+                privacyBusy = true
+                return true
+            }
+            return false
+        }
+        if acquiredImmediately { return }
+
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            let acquiredNow = stateLock.withLock { () -> Bool in
+                if !privacyBusy {
+                    privacyBusy = true
+                    return true
+                }
+                privacyWaiters.append(cont)
+                return false
+            }
+            if acquiredNow {
+                cont.resume()
+            }
+        }
+    }
+
+    private func releasePrivacyTurn() {
+        let next = stateLock.withLock { () -> CheckedContinuation<Void, Never>? in
+            if !privacyWaiters.isEmpty {
+                return privacyWaiters.removeFirst()
+            }
+            privacyBusy = false
+            return nil
+        }
+        next?.resume()
+    }
+
+    @discardableResult
+    public func applyPrivacy(ddcDim: Bool?, blackout: Bool?, brightness: Int? = nil) async -> (ddcDimmed: Bool, blackoutEnabled: Bool, brightness: Int?) {
+        await acquirePrivacyTurn()
+        defer { releasePrivacyTurn() }
+
+        // 方案 A：彻底停用软件黑色隐私窗，若旧客户端传入 blackout 则安全忽略并固定保持 blackoutEnabled = false
+        _ = blackout
+
+        // 无头虚拟横屏激活期间无物理屏可调背光：安全跳过 DDC 操作，不报错、不阻塞
+        if isHeadlessVirtualActive {
+            stateLock.withLock {
+                self.ddcDimmed = false
+                self.blackoutEnabled = false
+            }
+            onStatusChanged?()
+            return (false, false, nil)
+        }
+
+        if !hardwareActionsEnabled {
+            if let sim = simulatedPrivacyHandler {
+                let res = sim(ddcDim, false)
+                stateLock.withLock {
+                    if let targetBright = brightness {
+                        let clamped = max(0, min(100, targetBright))
+                        self.currentBrightness = clamped
+                        self.ddcDimmed = (clamped == 0)
+                    } else if let d = res.ddcDimmed {
+                        self.ddcDimmed = d
+                        if d { self.currentBrightness = 0 }
+                    } else if let wantDim = ddcDim {
+                        self.ddcDimmed = wantDim
+                        if wantDim { self.currentBrightness = 0 }
+                    }
+                    self.blackoutEnabled = false
+                }
+            } else {
+                stateLock.withLock {
+                    if let targetBright = brightness {
+                        let clamped = max(0, min(100, targetBright))
+                        self.currentBrightness = clamped
+                        self.ddcDimmed = (clamped == 0)
+                    } else if let wantDim = ddcDim {
+                        self.ddcDimmed = wantDim
+                        if wantDim {
+                            self.currentBrightness = 0
+                        } else if self.currentBrightness == 0 {
+                            self.currentBrightness = 50
+                        }
+                    }
+                    self.blackoutEnabled = false
+                }
+            }
+            let out = stateLock.withLock { (self.ddcDimmed, self.blackoutEnabled, self.currentBrightness) }
+            onStatusChanged?()
+            return out
+        }
+
+        if let targetBright = brightness {
+            let clamped = max(0, min(100, targetBright))
+            ensureDisplayBaselineCaptured()
+            ddcController.invalidateCachedService()
+            let res = ddcController.setBrightnessVerified(clamped)
+            stateLock.withLock {
+                self.ddcSupported = res.supported
+                if res.ok {
+                    self.currentBrightness = clamped
+                    self.ddcDimmed = (clamped == 0)
+                } else if let live = res.brightness {
+                    self.currentBrightness = live
+                    self.ddcDimmed = (live == 0)
+                }
+                self.blackoutEnabled = false
+            }
+        } else if let wantDim = ddcDim {
+            ensureDisplayBaselineCaptured()
+            if wantDim {
+                ddcController.invalidateCachedService()
+                let res = ddcController.dimToZeroVerified()
+                stateLock.withLock {
+                    self.ddcSupported = res.supported
+                    // 诚实上报真实回读结果：未验证压暗成功绝不虚报 ddcDimmed = true
+                    self.ddcDimmed = res.ok
+                    if res.ok {
+                        self.currentBrightness = 0
+                    }
+                    self.blackoutEnabled = false
+                }
+            } else {
+                ddcController.invalidateCachedService()
+                let expectedOriginal = ddcController.savedBrightnessSnapshot
+                let restored = ddcController.restoreOriginalBrightness()
+                let liveAfterRestore = restored ? (ddcController.readBrightness()?.current ?? expectedOriginal) : ddcController.readBrightness()?.current
+                let actualStillDimmed = restored ? false : ddcController.isDimmedState
+                stateLock.withLock {
+                    self.ddcDimmed = actualStillDimmed
+                    if let liveAfterRestore {
+                        self.currentBrightness = liveAfterRestore
+                    }
+                    self.blackoutEnabled = false
+                }
+            }
+        } else {
+            stateLock.withLock {
+                self.blackoutEnabled = false
+            }
+        }
+
+        let out = stateLock.withLock { (self.ddcDimmed, self.blackoutEnabled, self.currentBrightness) }
+        onStatusChanged?()
+        return out
+    }
+
+    // MARK: - 3. 切桌面、剪贴板历史、滚轮、鼠标、键盘（PROTECT-2 零剪贴板触碰）
+
+    public func switchSpace(direction rawDir: String) -> (ok: Bool, status: Int, error: String?) {
+        let norm = rawDir.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let dir: DesktopSpaceDirection
+        switch norm {
+        case "left": dir = .left
+        case "right": dir = .right
+        default: return (false, 400, "invalid_direction")
+        }
+        guard hardwareActionsEnabled else { return (true, 200, nil) }
+        let ok = inputInjector.switchDesktopSpace(dir)
+        return (ok, ok ? 200 : 500, ok ? nil : "space_switch_failed")
+    }
+
+    public func openClipboardHistory() -> Bool {
+        guard hardwareActionsEnabled else { return true }
+        return inputInjector.performAction(name: "screenclip_clipboard", hotkeyId: "screenclip_clipboard")
+    }
+
+    public func scroll(dx: Double, dy: Double) {
+        guard hardwareActionsEnabled else { return }
+        inputInjector.handleScroll(dx: dx, dy: dy, smooth: true)
+    }
+
+    public func handleMouse(action rawAction: String) -> (ok: Bool, status: Int, error: String?) {
+        let act = rawAction.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch act {
+        case "right_click":
+            if hardwareActionsEnabled { inputInjector.handleMouseClick(button: "right", clicks: 1) }
+            return (true, 200, nil)
+        case "left_click":
+            if hardwareActionsEnabled { inputInjector.handleMouseClick(button: "left", clicks: 1) }
+            return (true, 200, nil)
+        case "left_down":
+            if hardwareActionsEnabled { inputInjector.handleMouseButton(button: "left", isDown: true) }
+            return (true, 200, nil)
+        case "left_up":
+            if hardwareActionsEnabled { inputInjector.handleMouseButton(button: "left", isDown: false) }
+            return (true, 200, nil)
+        default:
+            return (false, 400, "invalid_mouse_action")
+        }
+    }
+
+    public func handleKey(_ req: CompanionKeyRequest) -> (ok: Bool, status: Int, error: String?) {
+        let act = req.action.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch act {
+        case "backspace", "delete_chars":
+            let cnt = max(1, min(500, req.count ?? 1))
+            if hardwareActionsEnabled { inputInjector.injectBackspaceRepeat(count: cnt) }
+            return (true, 200, nil)
+
+        case "enter":
+            if hardwareActionsEnabled { _ = inputInjector.handleKeyEvent(code: "Enter", modifiers: [], isDown: nil) }
+            return (true, 200, nil)
+
+        case "text":
+            let text = req.text ?? ""
+            guard !text.isEmpty else { return (false, 400, "empty_text") }
+            if hardwareActionsEnabled { inputInjector.injectUnicodeText(text) }
+            return (true, 200, nil)
+
+        case "shortcut":
+            guard let key = req.key, !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return (false, 400, "missing_key")
+            }
+            let mods = req.modifiers ?? []
+            if W3CKeyMap.isBlockedSystemShortcut(code: key, modifiers: mods) {
+                return (false, 403, "blocked_system_shortcut")
+            }
+            guard W3CKeyMap.keyCode(for: key) != nil else {
+                return (false, 400, "unknown_key")
+            }
+            if hardwareActionsEnabled {
+                _ = inputInjector.handleKeyEvent(code: key, modifiers: mods, isDown: nil)
+            }
+            return (true, 200, nil)
+
+        default:
+            return (false, 400, "invalid_key_action")
+        }
+    }
+
+    // MARK: - 4. 离线中文语音（TCP 有序二进制 PCM 流 + 零剪贴板直输 + String.count）
+
+    public func startVoiceSession(sampleRate: Int = 16000, lang: String = "zh-CN") async -> (ok: Bool, status: Int, body: [String: Any]) {
+        let turnId = UUID().uuidString
+        guard hardwareActionsEnabled else {
+            return (true, 200, ["ok": true, "turnId": turnId])
+        }
+        let result = await speechRecognizer.startSessionAsync(id: turnId, sampleRate: sampleRate, channels: 1, lang: lang)
+        if result.ok {
+            return (true, 200, ["ok": true, "turnId": turnId])
+        }
+        let status = (result.errorCode == "speech_unauthorized") ? 403 : 503
+        return (false, status, [
+            "ok": false,
+            "turnId": turnId,
+            "error": result.errorCode ?? "speech_start_failed",
+            "message": result.message ?? "启动语音识别失败"
+        ])
+    }
+
+    public func appendVoiceChunk(turnId: String, seq: Int, pcmData: Data) -> (ok: Bool, status: Int, body: [String: Any]) {
+        guard !turnId.isEmpty else {
+            return (false, 400, ["ok": false, "error": "missing_turn_id"])
+        }
+        guard !pcmData.isEmpty else {
+            return (false, 400, ["ok": false, "error": "empty_audio_chunk"])
+        }
+        guard pcmData.count % 2 == 0 else {
+            return (false, 400, ["ok": false, "error": "unaligned_pcm16"])
+        }
+        if hardwareActionsEnabled {
+            speechRecognizer.appendRawPCMChunk(id: turnId, seq: seq, pcmData: pcmData)
+        }
+        return (true, 200, ["ok": true, "turnId": turnId, "seq": seq, "receivedBytes": pcmData.count])
+    }
+
+    public func endVoiceSession(turnId: String) async -> (ok: Bool, status: Int, response: CompanionVoiceEndResponse) {
+        guard !turnId.isEmpty else {
+            return (false, 400, CompanionVoiceEndResponse(ok: false, text: "", error: "missing_turn_id", message: "缺少 turnId"))
+        }
+        guard hardwareActionsEnabled else {
+            return (true, 200, CompanionVoiceEndResponse(ok: true, text: ""))
+        }
+        let outcome = await speechRecognizer.endSessionAndWait(id: turnId)
+        if outcome.ok && !outcome.text.isEmpty {
+            // 严守 PROTECT-2：逐标量 CGEvent Unicode 直接注入焦点输入框，绝对零剪贴板触碰
+            inputInjector.injectUnicodeText(outcome.text)
+        }
+        let resp = CompanionVoiceEndResponse(
+            ok: outcome.ok,
+            text: outcome.text,
+            error: outcome.errorCode,
+            message: outcome.message
+        )
+        return (outcome.ok, 200, resp)
+    }
+
+    // MARK: - 5. Sunshine 4 位 PIN 秒配对（stdin 直喂 -0）
+
+    public func submitSunshinePIN(_ pin: String) -> (ok: Bool, status: Int, error: String?, message: String?) {
+        do {
+            try sunshineManager.submitPairingPIN(pin)
+            return (true, 200, nil, nil)
+        } catch let err as SunshineManagerError {
+            switch err {
+            case .invalidPIN:
+                return (false, 400, "invalid_pin", err.localizedDescription)
+            case .notRunning:
+                return (false, 409, "sunshine_not_running", err.localizedDescription)
+            default:
+                return (false, 500, "sunshine_pin_failed", err.localizedDescription)
+            }
+        } catch {
+            return (false, 500, "sunshine_pin_failed", error.localizedDescription)
+        }
+    }
+
+    // MARK: - 6. 优雅停服、强杀托管 Sunshine 与精准还原显示（幂等）
+
+    public func shutdownAndRestore(reason: SessionEndReason, keepPrivacyShell: Bool = false) async -> (restoredResolution: Bool, keptPrivacyShell: Bool) {
+        let alreadyCleaned = stateLock.withLock { () -> Bool in
+            if isCleanedUp { return true }
+            isCleanedUp = true
+            return false
+        }
+        if alreadyCleaned {
+            return (true, keepPrivacyShell)
+        }
+
+        removeScreenParametersObserver()
+        displayLossTask?.cancel()
+        displayLossTask = nil
+
+        speechRecognizer.cancelActiveSession()
+        if hardwareActionsEnabled {
+            inputInjector.releaseAllPressedInputs()
+        }
+        stateLock.withLock {
+            simulatedVirtualPortrait = false
+            simulatedHeadlessVirtualActive = false
+        }
+
+        // 无条件彻底终止托管的 Sunshine 子进程（SIGTERM -> SIGKILL），保证 0 录屏、0 紫点
+        sunshineManager.stop()
+
+        let shouldLockAfterRestore = (reason == .clientEnded) && stateLock.withLock { lockAndSleepOnDisconnect }
+
+        guard hardwareActionsEnabled else {
+            if shouldLockAfterRestore {
+                await triggerPostRestoreLockAndSleep()
+            }
+            return (true, keepPrivacyShell)
+        }
+
+        if portraitVirtualController.isActive {
+            portraitVirtualController.deactivate()
+        }
+        if headlessVirtualController.isActive {
+            headlessVirtualController.deactivate()
+        }
+
+        let hadSwitchedResolution = displayController.hasSwitchedMode
+        let restoredResolution = currentOnlinePhysicalDisplayCount() > 0 ? displayController.restoreOriginalMode() : true
+
+        if !keepPrivacyShell {
+            if hadSwitchedResolution && currentOnlinePhysicalDisplayCount() > 0 {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+            }
+            if currentOnlinePhysicalDisplayCount() > 0 {
+                ddcController.invalidateCachedService()
+                let savedOrigBright = ddcController.savedBrightnessSnapshot
+                let restoredBright = ddcController.restoreOriginalBrightness()
+                let refreshedBright = restoredBright ? (ddcController.readBrightness()?.current ?? savedOrigBright) : ddcController.readBrightness()?.current
+                stateLock.withLock {
+                    if let refreshedBright {
+                        currentBrightness = refreshedBright
+                    }
+                }
+            }
+            powerHelper.releasePreventDisplaySleep()
+            powerHelper.releasePreventSystemSleep()
+            stateLock.withLock {
+                ddcDimmed = false
+                blackoutEnabled = false
+                displayPreset = "original"
+            }
+            onStatusChanged?()
+        } else {
+            powerHelper.releasePreventDisplaySleep()
+            powerHelper.releasePreventSystemSleep()
+        }
+
+        // 严格顺序：仅当手机主动正常断开（clientEnded）且开关开启时，在分辨率/亮度全部还原后锁屏熄屏；紧急停止/本机 3 次 Esc 绝不触发
+        if shouldLockAfterRestore {
+            await triggerPostRestoreLockAndSleep()
+        }
+
+        return (restoredResolution, keepPrivacyShell)
+    }
+}
+
+// MARK: - OfficeCompanionServer（纯 Swift Network.framework HTTP/1.1 服务，监听 0.0.0.0:19450）
+
+public final class OfficeCompanionServer {
+    private static let maxRequestBytes = 1 * 1024 * 1024 // 单请求硬上限 1 MB 防内存暴涨
+    private static let maxLogBytes = 200 * 1024          // 单次会话日志硬上限 200 KB 防磁盘膨胀
+
+    public static var defaultLogFileURL: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
+        return base
+            .appendingPathComponent("ScreenClip", isDirectory: true)
+            .appendingPathComponent("companion-last.log", isDirectory: false)
+    }
+
+    private let port: UInt16
+    private let authLimiter: CompanionAuthLimiter
+    private let controller: OfficeCompanionController
+    private let logFileURL: URL?
+    private let logLock = NSLock()
+    private var logBytesWritten: Int = 0
+    private var logTruncatedNoticeWritten = false
+    private let isoFormatter: ISO8601DateFormatter = {
+        let fmt = ISO8601DateFormatter()
+        fmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return fmt
+    }()
+    private let serverQueue = DispatchQueue(label: "com.local.screenclip.companion.http", qos: .userInitiated)
+    private var listener: NWListener?
+    private var actualPort: UInt16 = 0
+
+    public init(
+        port: UInt16 = HelperConstants.defaultCompanionPort,
+        token: String,
+        controller: OfficeCompanionController,
+        maxAuthFailures: Int = 10,
+        lockoutSeconds: TimeInterval = 60.0,
+        logFileURL: URL? = OfficeCompanionServer.defaultLogFileURL
+    ) {
+        self.port = port
+        self.authLimiter = CompanionAuthLimiter(
+            token: token,
+            maxFailedAttempts: maxAuthFailures,
+            lockoutDurationSeconds: lockoutSeconds
+        )
+        self.controller = controller
+        self.logFileURL = logFileURL
+    }
+
+    deinit {
+        stop()
+    }
+
+    public var currentToken: String {
+        authLimiter.token
+    }
+
+    public var boundPort: UInt16 {
+        actualPort != 0 ? actualPort : port
+    }
+
+    public func updateToken(_ newToken: String) {
+        authLimiter.updateToken(newToken)
+    }
+
+    /// 启动 HTTP 监听（默认 0.0.0.0:19450，传 port=0 时由系统分配随机空闲端口便于测试）
+    @discardableResult
+    public func start() throws -> UInt16 {
+        let params = NWParameters.tcp
+        params.allowLocalEndpointReuse = true
+
+        let nwListener: NWListener
+        if port == 0 {
+            nwListener = try NWListener(using: params)
+        } else {
+            guard let nwPort = NWEndpoint.Port(rawValue: port) else {
+                throw NSError(domain: "com.local.screenclip.companion.http", code: 1, userInfo: [NSLocalizedDescriptionKey: "无效监听端口：\(port)"])
+            }
+            nwListener = try NWListener(using: params, on: nwPort)
+        }
+
+        let readySem = DispatchSemaphore(value: 0)
+        var startError: Error?
+        var signaled = false
+
+        nwListener.stateUpdateHandler = { [weak self] state in
+            switch state {
+            case .ready:
+                self?.actualPort = nwListener.port?.rawValue ?? self?.port ?? 0
+                if !signaled {
+                    signaled = true
+                    readySem.signal()
+                }
+            case .failed(let err):
+                startError = err
+                if !signaled {
+                    signaled = true
+                    readySem.signal()
+                }
+            default:
+                break
+            }
+        }
+
+        nwListener.newConnectionHandler = { [weak self] conn in
+            self?.handleConnection(conn)
+        }
+
+        self.listener = nwListener
+        nwListener.start(queue: serverQueue)
+
+        let waitResult = readySem.wait(timeout: .now() + 3.0)
+        if let err = startError {
+            nwListener.cancel()
+            self.listener = nil
+            throw err
+        }
+        if waitResult == .timedOut {
+            nwListener.cancel()
+            self.listener = nil
+            throw NSError(domain: "com.local.screenclip.companion.http", code: 2, userInfo: [NSLocalizedDescriptionKey: "启动伴随 HTTP 监听超时"])
+        }
+
+        // 启动时截断创建单次会话日志（0600，上限 200 KB）并记录脱敏权限与环境摘要
+        resetSessionLog()
+        appendSanitizedLog(
+            "START port=\(boundPort) sunshineInstalled=\(controller.sunshineManager.isInstalled) accessibility=\(AXIsProcessTrusted()) postEvent=\(CGPreflightPostEventAccess()) speechAvailable=\(LocalSpeechRecognizer.isSupported)"
+        )
+        return boundPort
+    }
+
+    public func stop() {
+        listener?.cancel()
+        listener = nil
+    }
+
+    // MARK: - HTTP/1.1 连接解析与路由分发
+
+    private struct ParsedHTTPRequest {
+        let method: String
+        let path: String
+        let query: [String: String]
+        let headers: [String: String]
+        let body: Data
+    }
+
+    private func handleConnection(_ conn: NWConnection) {
+        conn.start(queue: serverQueue)
+        receiveHTTPMessage(on: conn, buffer: Data())
+    }
+
+    private func receiveHTTPMessage(on conn: NWConnection, buffer: Data) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] content, _, isComplete, error in
+            guard let self else {
+                conn.cancel()
+                return
+            }
+            var acc = buffer
+            if let content, !content.isEmpty {
+                acc.append(content)
+            }
+            if acc.count > Self.maxRequestBytes {
+                self.sendJSON(conn, status: 413, reason: "Payload Too Large", object: ["ok": false, "error": "payload_too_large"])
+                return
+            }
+
+            let sep = Data("\r\n\r\n".utf8)
+            if let headerRange = acc.range(of: sep) {
+                let headerData = acc[..<headerRange.lowerBound]
+                let bodyStart = headerRange.upperBound
+                guard let headerText = String(data: headerData, encoding: .utf8) else {
+                    self.sendJSON(conn, status: 400, reason: "Bad Request", object: ["ok": false, "error": "invalid_header"])
+                    return
+                }
+                let lines = headerText.components(separatedBy: "\r\n")
+                guard let reqLine = lines.first else {
+                    self.sendJSON(conn, status: 400, reason: "Bad Request", object: ["ok": false, "error": "empty_request"])
+                    return
+                }
+                let parts = reqLine.split(separator: " ", omittingEmptySubsequences: true)
+                guard parts.count >= 2 else {
+                    self.sendJSON(conn, status: 400, reason: "Bad Request", object: ["ok": false, "error": "malformed_request_line"])
+                    return
+                }
+                let method = String(parts[0]).uppercased()
+                let rawTarget = String(parts[1])
+
+                var headers: [String: String] = [:]
+                for line in lines.dropFirst() {
+                    if let colon = line.firstIndex(of: ":") {
+                        let k = String(line[..<colon]).trimmingCharacters(in: .whitespaces).lowercased()
+                        let v = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+                        headers[k] = v
+                    }
+                }
+
+                let contentLength = Int(headers["content-length"] ?? "0") ?? 0
+                if contentLength < 0 || contentLength > Self.maxRequestBytes {
+                    self.sendJSON(conn, status: 413, reason: "Payload Too Large", object: ["ok": false, "error": "payload_too_large"])
+                    return
+                }
+                let currentBodyCount = acc.count - bodyStart
+                if currentBodyCount < contentLength && !isComplete && error == nil {
+                    self.receiveHTTPMessage(on: conn, buffer: acc)
+                    return
+                }
+
+                let bodySlice = acc.subdata(in: bodyStart..<min(acc.count, bodyStart + contentLength))
+                let (path, query) = Self.splitPathAndQuery(rawTarget)
+                let req = ParsedHTTPRequest(
+                    method: method,
+                    path: path,
+                    query: query,
+                    headers: headers,
+                    body: bodySlice
+                )
+                Task {
+                    await self.dispatch(req, on: conn)
+                }
+                return
+            }
+
+            if isComplete || error != nil {
+                conn.cancel()
+                return
+            }
+            self.receiveHTTPMessage(on: conn, buffer: acc)
+        }
+    }
+
+    private func dispatch(_ req: ParsedHTTPRequest, on conn: NWConnection) async {
+        guard req.path.hasPrefix("/api/") else {
+            sendJSON(conn, status: 404, reason: "Not Found", object: ["ok": false, "error": "not_found"])
+            return
+        }
+
+        // 所有 /api/* 请求强制校验 X-SC-Token（连续错 10 次触发临时限流）
+        let auth = authLimiter.verify(headerToken: req.headers["x-sc-token"])
+        switch auth {
+        case .authorized:
+            break
+        case .unauthorized:
+            logRequest(req, status: 401, err: "unauthorized")
+            sendJSON(conn, status: 401, reason: "Unauthorized", object: ["ok": false, "error": "unauthorized"])
+            return
+        case .rateLimited(let retryAfter):
+            logRequest(req, status: 429, err: "rate_limited")
+            sendJSON(
+                conn,
+                status: 429,
+                reason: "Too Many Requests",
+                object: ["ok": false, "error": "rate_limited", "retryAfterSeconds": retryAfter],
+                extraHeaders: ["Retry-After": String(retryAfter)]
+            )
+            return
+        }
+
+        switch (req.method, req.path) {
+        case ("GET", "/api/status"):
+            let status = controller.currentStatusResponse()
+            logRequest(req, status: 200, err: nil)
+            sendEncodable(conn, status: 200, reason: "OK", value: status)
+
+        case ("POST", "/api/resolution"):
+            guard let payload = try? JSONDecoder().decode(CompanionResolutionRequest.self, from: req.body) else {
+                logRequest(req, status: 400, err: "invalid_json")
+                sendJSON(conn, status: 400, reason: "Bad Request", object: ["ok": false, "error": "invalid_json"])
+                return
+            }
+            let res = await controller.applyResolution(payload)
+            let safePreset = payload.preset
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+                .replacingOccurrences(of: " ", with: "_")
+            let switchedFlag = (res.body["switched"] as? Bool) ?? false
+            let liveW = (res.body["width"] as? Int) ?? 0
+            let liveH = (res.body["height"] as? Int) ?? 0
+            let sunshineRestarted = (res.body["sunshineRestarted"] as? Bool) ?? false
+            let isVirtualPortraitResp = (res.body["virtualPortrait"] as? Bool) ?? false
+            var resExtra = "preset=\(safePreset) switched=\(switchedFlag) dim=\(liveW)x\(liveH) sunshineRestarted=\(sunshineRestarted)"
+            if safePreset == "virtual_portrait" || isVirtualPortraitResp {
+                resExtra += " mainID=\(CGMainDisplayID()) vID=\(controller.activeVirtualDisplayID)"
+            }
+            logRequest(req, status: res.status, err: res.ok ? nil : (res.body["error"] as? String ?? "resolution_failed"), extra: resExtra)
+            sendJSON(conn, status: res.status, reason: Self.httpReason(for: res.status), object: res.body)
+
+        case ("GET", "/api/unlock/challenge"):
+            let challenge = controller.issueUnlockChallenge()
+            logRequest(req, status: 200, err: nil, extra: "expires=\(challenge.expiresInSeconds)")
+            sendEncodable(conn, status: 200, reason: "OK", value: challenge)
+
+        case ("POST", "/api/session/unlock"):
+            guard let payload = try? JSONDecoder().decode(CompanionUnlockRequest.self, from: req.body) else {
+                logRequest(req, status: 400, err: "invalid_json")
+                sendJSON(conn, status: 400, reason: "Bad Request", object: ["ok": false, "unlocked": false, "error": "invalid_json"])
+                return
+            }
+            let res = await controller.performEncryptedUnlock(
+                challengeId: payload.challengeId,
+                ciphertextBase64: payload.ciphertextBase64,
+                token: currentToken
+            )
+            let unlockedFlag = (res.body["unlocked"] as? Bool) ?? false
+            logRequest(req, status: res.status, err: res.ok ? nil : (res.body["error"] as? String ?? "unlock_failed"), extra: "unlocked=\(unlockedFlag)")
+            var extraHeaders: [String: String] = [:]
+            if let retry = res.retryAfter {
+                extraHeaders["Retry-After"] = String(retry)
+            }
+            sendJSON(conn, status: res.status, reason: Self.httpReason(for: res.status), object: res.body, extraHeaders: extraHeaders)
+
+        case ("POST", "/api/session/wake"):
+            let wakeReq: CompanionWakeRequest
+            if req.body.isEmpty {
+                wakeReq = CompanionWakeRequest()
+            } else {
+                guard let decoded = try? JSONDecoder().decode(CompanionWakeRequest.self, from: req.body) else {
+                    logRequest(req, status: 400, err: "invalid_json")
+                    sendJSON(conn, status: 400, reason: "Bad Request", object: ["ok": false, "error": "invalid_json"])
+                    return
+                }
+                wakeReq = decoded
+            }
+            let res = await controller.wakeSession(wakeReq)
+            let sRun = (res.body["sunshineRunning"] as? Bool) ?? false
+            let hVirt = (res.body["headlessVirtualActive"] as? Bool) ?? false
+            let onlineCnt = (res.body["onlineDisplayCount"] as? Int) ?? controller.currentOnlinePhysicalDisplayCount()
+            let extra = "sunshineRunning=\(sRun) headless=\(hVirt) online=\(onlineCnt) standby=\(controller.isStandbyModeEnabled)"
+            logRequest(req, status: res.status, err: res.ok ? nil : (res.body["error"] as? String ?? "wake_failed"), extra: extra)
+            sendJSON(conn, status: res.status, reason: Self.httpReason(for: res.status), object: res.body)
+
+        case ("POST", "/api/session/disconnect"):
+            var stopRemote = true
+            if !req.body.isEmpty {
+                guard let payload = try? JSONDecoder().decode(CompanionDisconnectRequest.self, from: req.body) else {
+                    logRequest(req, status: 400, err: "invalid_json")
+                    sendJSON(conn, status: 400, reason: "Bad Request", object: ["ok": false, "error": "invalid_json"])
+                    return
+                }
+                stopRemote = payload.stopRemote ?? true
+            }
+            let stayStandby = controller.isStandbyModeEnabled
+            logRequest(req, status: 200, err: nil, extra: "stopRemote=\(stopRemote) standby=\(stayStandby)")
+            sendJSON(conn, status: 200, reason: "OK", object: [
+                "ok": true,
+                "stopping": stopRemote && !stayStandby,
+                "standby": stayStandby
+            ])
+            if stopRemote {
+                if stayStandby {
+                    // 零紫点待命模式：仅彻底关闭 Sunshine（熄灭紫点）、销毁临时虚拟屏并还原物理显示，按开关自动锁屏熄屏，保持 Helper 轻量待命在线
+                    let ctrl = self.controller
+                    Task {
+                        try? await Task.sleep(nanoseconds: 120_000_000)
+                        _ = await ctrl.returnToStandby(triggerLockAndSleepIfEnabled: true)
+                    }
+                } else {
+                    // 非待命模式：等待 120ms 确保 HTTP 200 完整冲刷后，连同 Helper 一起停服并还原显示
+                    let disconnectHandler = controller.onClientRequestedDisconnect
+                    DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.12) {
+                        disconnectHandler?()
+                    }
+                }
+            }
+
+        case ("POST", "/api/space"):
+            guard let payload = try? JSONDecoder().decode(CompanionSpaceRequest.self, from: req.body) else {
+                logRequest(req, status: 400, err: "invalid_json")
+                sendJSON(conn, status: 400, reason: "Bad Request", object: ["ok": false, "error": "invalid_json"])
+                return
+            }
+            let res = controller.switchSpace(direction: payload.direction)
+            logRequest(req, status: res.status, err: res.ok ? nil : (res.error ?? "space_failed"))
+            if res.ok {
+                sendJSON(conn, status: 200, reason: "OK", object: ["ok": true, "direction": payload.direction])
+            } else {
+                sendJSON(conn, status: res.status, reason: Self.httpReason(for: res.status), object: ["ok": false, "error": res.error ?? "space_failed"])
+            }
+
+        case ("POST", "/api/clipboard-history"):
+            let ok = controller.openClipboardHistory()
+            logRequest(req, status: ok ? 200 : 500, err: ok ? nil : "clipboard_invoke_failed")
+            sendJSON(conn, status: ok ? 200 : 500, reason: ok ? "OK" : "Internal Server Error", object: ["ok": ok])
+
+        case ("POST", "/api/scroll"):
+            guard let payload = try? JSONDecoder().decode(CompanionScrollRequest.self, from: req.body) else {
+                logRequest(req, status: 400, err: "invalid_json")
+                sendJSON(conn, status: 400, reason: "Bad Request", object: ["ok": false, "error": "invalid_json"])
+                return
+            }
+            controller.scroll(dx: payload.dx ?? 0.0, dy: payload.dy)
+            logRequest(req, status: 200, err: nil)
+            sendJSON(conn, status: 200, reason: "OK", object: ["ok": true])
+
+        case ("POST", "/api/mouse"):
+            guard let payload = try? JSONDecoder().decode(CompanionMouseRequest.self, from: req.body) else {
+                logRequest(req, status: 400, err: "invalid_json")
+                sendJSON(conn, status: 400, reason: "Bad Request", object: ["ok": false, "error": "invalid_json"])
+                return
+            }
+            let res = controller.handleMouse(action: payload.action)
+            logRequest(req, status: res.status, err: res.ok ? nil : (res.error ?? "mouse_failed"))
+            if res.ok {
+                sendJSON(conn, status: 200, reason: "OK", object: ["ok": true, "action": payload.action])
+            } else {
+                sendJSON(conn, status: res.status, reason: Self.httpReason(for: res.status), object: ["ok": false, "error": res.error ?? "mouse_failed"])
+            }
+
+        case ("POST", "/api/key"):
+            guard let payload = try? JSONDecoder().decode(CompanionKeyRequest.self, from: req.body) else {
+                logRequest(req, status: 400, err: "invalid_json")
+                sendJSON(conn, status: 400, reason: "Bad Request", object: ["ok": false, "error": "invalid_json"])
+                return
+            }
+            let res = controller.handleKey(payload)
+            logRequest(req, status: res.status, err: res.ok ? nil : (res.error ?? "key_failed"))
+            if res.ok {
+                sendJSON(conn, status: 200, reason: "OK", object: ["ok": true])
+            } else {
+                sendJSON(conn, status: res.status, reason: Self.httpReason(for: res.status), object: ["ok": false, "error": res.error ?? "key_failed"])
+            }
+
+        case ("POST", "/api/privacy"):
+            guard let payload = try? JSONDecoder().decode(CompanionPrivacyRequest.self, from: req.body) else {
+                logRequest(req, status: 400, err: "invalid_json")
+                sendJSON(conn, status: 400, reason: "Bad Request", object: ["ok": false, "error": "invalid_json"])
+                return
+            }
+            let state = await controller.applyPrivacy(ddcDim: payload.ddcDim, blackout: payload.blackout, brightness: payload.brightness)
+            let brightStr = state.brightness.map(String.init) ?? "nil"
+            logRequest(req, status: 200, err: nil, extra: "ddcDimmed=\(state.ddcDimmed) blackout=\(state.blackoutEnabled) brightness=\(brightStr)")
+            var respBody: [String: Any] = [
+                "ok": true,
+                "ddcDimmed": state.ddcDimmed,
+                "blackoutEnabled": state.blackoutEnabled
+            ]
+            if let b = state.brightness {
+                respBody["brightness"] = b
+            }
+            sendJSON(conn, status: 200, reason: "OK", object: respBody)
+
+        case ("POST", "/api/voice/start"):
+            var sampleRate = 16000
+            var lang = "zh-CN"
+            if !req.body.isEmpty,
+               let dict = try? JSONSerialization.jsonObject(with: req.body) as? [String: Any] {
+                if let sr = dict["sampleRate"] as? Int { sampleRate = sr }
+                if let l = dict["lang"] as? String, !l.isEmpty { lang = l }
+            }
+            let res = await controller.startVoiceSession(sampleRate: sampleRate, lang: lang)
+            logRequest(req, status: res.status, err: res.ok ? nil : (res.body["error"] as? String ?? "voice_start_failed"))
+            sendJSON(conn, status: res.status, reason: Self.httpReason(for: res.status), object: res.body)
+
+        case ("POST", "/api/voice/chunk"):
+            let turnId = req.query["turnId"] ?? ""
+            let seq = Int(req.query["seq"] ?? "-1") ?? -1
+            let res = controller.appendVoiceChunk(turnId: turnId, seq: seq, pcmData: req.body)
+            logRequest(req, status: res.status, err: res.ok ? nil : (res.body["error"] as? String ?? "voice_chunk_failed"))
+            sendJSON(conn, status: res.status, reason: Self.httpReason(for: res.status), object: res.body)
+
+        case ("POST", "/api/voice/end"):
+            var turnId = req.query["turnId"] ?? ""
+            if turnId.isEmpty, !req.body.isEmpty,
+               let dict = try? JSONSerialization.jsonObject(with: req.body) as? [String: Any],
+               let bodyTurn = dict["turnId"] as? String {
+                turnId = bodyTurn
+            }
+            let res = await controller.endVoiceSession(turnId: turnId)
+            logRequest(req, status: res.status, err: res.ok ? nil : (res.response.error ?? "voice_end_failed"))
+            sendEncodable(conn, status: res.status, reason: Self.httpReason(for: res.status), value: res.response)
+
+        case ("POST", "/api/sunshine/pin"):
+            guard let payload = try? JSONDecoder().decode(CompanionSunshinePINRequest.self, from: req.body) else {
+                logRequest(req, status: 400, err: "invalid_json")
+                sendJSON(conn, status: 400, reason: "Bad Request", object: ["ok": false, "error": "invalid_json"])
+                return
+            }
+            let res = controller.submitSunshinePIN(payload.pin)
+            logRequest(req, status: res.status, err: res.ok ? nil : (res.error ?? "sunshine_pin_failed"))
+            if res.ok {
+                sendJSON(conn, status: 200, reason: "OK", object: ["ok": true])
+            } else {
+                sendJSON(conn, status: res.status, reason: Self.httpReason(for: res.status), object: [
+                    "ok": false,
+                    "error": res.error ?? "sunshine_pin_failed",
+                    "message": res.message ?? "提交 PIN 失败"
+                ])
+            }
+
+        default:
+            logRequest(req, status: 404, err: "not_found")
+            sendJSON(conn, status: 404, reason: "Not Found", object: ["ok": false, "error": "not_found"])
+        }
+    }
+
+    // MARK: - 脱敏结构化运行日志（0600，单次会话上限 200 KB，绝不记录 Token/语音文本/键入文本）
+
+    private func logRequest(_ req: ParsedHTTPRequest, status: Int, err: String?, extra: String? = nil) {
+        let errField = (err?.isEmpty == false) ? err! : "none"
+        if let extra, !extra.isEmpty {
+            appendSanitizedLog("REQ method=\(req.method) path=\(req.path) status=\(status) err=\(errField) \(extra)")
+        } else {
+            appendSanitizedLog("REQ method=\(req.method) path=\(req.path) status=\(status) err=\(errField)")
+        }
+    }
+
+    private func resetSessionLog() {
+        guard let url = logFileURL else { return }
+        logLock.withLock {
+            let fm = FileManager.default
+            let dir = url.deletingLastPathComponent()
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+            _ = fm.createFile(atPath: url.path, contents: Data(), attributes: [.posixPermissions: 0o600])
+            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            logBytesWritten = 0
+            logTruncatedNoticeWritten = false
+        }
+    }
+
+    private func appendSanitizedLog(_ payload: String) {
+        guard let url = logFileURL else { return }
+        let ts = isoFormatter.string(from: Date())
+        let lineData = Data("\(ts) \(payload)\n".utf8)
+
+        logLock.withLock {
+            let fm = FileManager.default
+            if !fm.fileExists(atPath: url.path) {
+                let dir = url.deletingLastPathComponent()
+                try? fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                _ = fm.createFile(atPath: url.path, contents: Data(), attributes: [.posixPermissions: 0o600])
+                logBytesWritten = 0
+                logTruncatedNoticeWritten = false
+            }
+
+            if logBytesWritten + lineData.count > Self.maxLogBytes {
+                if !logTruncatedNoticeWritten {
+                    logTruncatedNoticeWritten = true
+                    let notice = Data("\(ts) LOG_TRUNCATED limitBytes=\(Self.maxLogBytes)\n".utf8)
+                    if let fh = try? FileHandle(forWritingTo: url) {
+                        defer { try? fh.close() }
+                        _ = try? fh.seekToEnd()
+                        try? fh.write(contentsOf: notice)
+                    }
+                }
+                return
+            }
+
+            if let fh = try? FileHandle(forWritingTo: url) {
+                defer { try? fh.close() }
+                _ = try? fh.seekToEnd()
+                try? fh.write(contentsOf: lineData)
+                logBytesWritten += lineData.count
+            }
+            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        }
+    }
+
+    private func sendEncodable<T: Encodable>(_ conn: NWConnection, status: Int, reason: String, value: T) {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let data = try? encoder.encode(value) else {
+            sendJSON(conn, status: 500, reason: "Internal Server Error", object: ["ok": false, "error": "encode_failed"])
+            return
+        }
+        sendRawResponse(conn, status: status, reason: reason, body: data)
+    }
+
+    private func sendJSON(
+        _ conn: NWConnection,
+        status: Int,
+        reason: String,
+        object: [String: Any],
+        extraHeaders: [String: String] = [:]
+    ) {
+        let data = (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? Data("{\"ok\":false}".utf8)
+        sendRawResponse(conn, status: status, reason: reason, body: data, extraHeaders: extraHeaders)
+    }
+
+    private func sendRawResponse(
+        _ conn: NWConnection,
+        status: Int,
+        reason: String,
+        body: Data,
+        extraHeaders: [String: String] = [:]
+    ) {
+        var headerLines = [
+            "HTTP/1.1 \(status) \(reason)",
+            "Content-Type: application/json; charset=utf-8",
+            "Content-Length: \(body.count)",
+            "Cache-Control: no-store",
+            "Connection: close"
+        ]
+        for (k, v) in extraHeaders {
+            headerLines.append("\(k): \(v)")
+        }
+        var response = Data((headerLines.joined(separator: "\r\n") + "\r\n\r\n").utf8)
+        response.append(body)
+        conn.send(content: response, completion: .contentProcessed { _ in
+            conn.cancel()
+        })
+    }
+
+    private static func splitPathAndQuery(_ rawTarget: String) -> (path: String, query: [String: String]) {
+        guard let qIndex = rawTarget.firstIndex(of: "?") else {
+            return (rawTarget, [:])
+        }
+        let path = String(rawTarget[..<qIndex])
+        let queryStr = String(rawTarget[rawTarget.index(after: qIndex)...])
+        var map: [String: String] = [:]
+        for pair in queryStr.split(separator: "&") {
+            let kv = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            if let rawK = kv.first {
+                let k = String(rawK).removingPercentEncoding ?? String(rawK)
+                let rawV = kv.count > 1 ? String(kv[1]) : ""
+                let v = rawV.removingPercentEncoding ?? rawV
+                map[k] = v
+            }
+        }
+        return (path, map)
+    }
+
+    private static func httpReason(for status: Int) -> String {
+        switch status {
+        case 200: return "OK"
+        case 400: return "Bad Request"
+        case 401: return "Unauthorized"
+        case 403: return "Forbidden"
+        case 404: return "Not Found"
+        case 409: return "Conflict"
+        case 413: return "Payload Too Large"
+        case 423: return "Locked"
+        case 429: return "Too Many Requests"
+        case 501: return "Not Implemented"
+        case 503: return "Service Unavailable"
+        default: return "Internal Server Error"
+        }
+    }
+}

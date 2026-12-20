@@ -54,11 +54,11 @@ xcrun swiftc -O -framework AppKit -framework Carbon Sources/Shortcuts.swift Sour
 .build/native-hotkey-tests
 selection_sources=(Sources/*.swift)
 selection_sources=(${selection_sources:#Sources/main.swift})
-xcrun swiftc -O -swift-version 5 -framework AppKit -framework ScreenCaptureKit -framework Carbon -framework SwiftUI -framework Translation -framework Vision -framework NaturalLanguage -framework Security -framework ServiceManagement ${selection_sources[@]} Tests/SelectionCancelTests.swift -o .build/selection-cancel-tests
+xcrun swiftc -O -swift-version 5 -framework AppKit -framework ScreenCaptureKit -framework Carbon -framework SwiftUI -framework Translation -framework Vision -framework NaturalLanguage -framework Security -framework ServiceManagement -framework IOKit -framework CoreAudio ${selection_sources[@]} Tests/SelectionCancelTests.swift -o .build/selection-cancel-tests
 .build/selection-cancel-tests
 xcrun swiftc -O -framework AppKit -framework ScreenCaptureKit Sources/Stitcher.swift Sources/Raster.swift Sources/FrozenScreenCapture.swift Tests/FrozenScreenFrameTests.swift -o .build/frozen-frame-tests
 .build/frozen-frame-tests
-xcrun swiftc -O -swift-version 5 -framework AppKit -framework ScreenCaptureKit -framework Carbon -framework SwiftUI -framework Translation -framework Vision -framework NaturalLanguage -framework Security -framework ServiceManagement ${selection_sources[@]} Tests/FrozenSelectionTests.swift -o .build/frozen-selection-tests
+xcrun swiftc -O -swift-version 5 -framework AppKit -framework ScreenCaptureKit -framework Carbon -framework SwiftUI -framework Translation -framework Vision -framework NaturalLanguage -framework Security -framework ServiceManagement -framework IOKit -framework CoreAudio ${selection_sources[@]} Tests/FrozenSelectionTests.swift -o .build/frozen-selection-tests
 .build/frozen-selection-tests
 xcrun swiftc -O -framework AppKit -framework Carbon -framework ServiceManagement Sources/Shortcuts.swift Sources/ShortcutRecorder.swift Sources/LoginItem.swift Sources/Appearance.swift Sources/MainWindow.swift Tests/Preview.swift -o .build/ui-preview
 .build/ui-preview
@@ -90,28 +90,41 @@ xcrun swiftc -O -framework AppKit Sources/Stitcher.swift Sources/Raster.swift So
 .build/overlay-layout-tests
 preview_sources=(Sources/*.swift)
 preview_sources=("${(@)preview_sources:#Sources/main.swift}")
-xcrun swiftc -O -swift-version 5 -target "$(uname -m)-apple-macos14.0" -framework AppKit -framework ScreenCaptureKit -framework Carbon -framework SwiftUI -framework Translation -framework Vision -framework NaturalLanguage -framework Security -framework ServiceManagement \
+xcrun swiftc -O -swift-version 5 -target "$(uname -m)-apple-macos14.0" -framework AppKit -framework ScreenCaptureKit -framework Carbon -framework SwiftUI -framework Translation -framework Vision -framework NaturalLanguage -framework Security -framework ServiceManagement -framework IOKit -framework CoreAudio \
   "${preview_sources[@]}" Tests/TranslationPreview.swift -o .build/translation-preview
 .build/translation-preview
-xcrun swiftc -O -swift-version 5 -target "$(uname -m)-apple-macos14.0" -framework AppKit -framework ScreenCaptureKit -framework Carbon -framework SwiftUI -framework Translation -framework Vision -framework NaturalLanguage -framework Security -framework ServiceManagement \
+xcrun swiftc -O -swift-version 5 -target "$(uname -m)-apple-macos14.0" -framework AppKit -framework ScreenCaptureKit -framework Carbon -framework SwiftUI -framework Translation -framework Vision -framework NaturalLanguage -framework Security -framework ServiceManagement -framework IOKit -framework CoreAudio \
   "${preview_sources[@]}" Tests/TranslationSettingsTests.swift -o .build/translation-settings-tests
 .build/translation-settings-tests
-xcrun swiftc -O -swift-version 5 -target "$(uname -m)-apple-macos14.0" -framework AppKit -framework ScreenCaptureKit -framework Carbon -framework SwiftUI -framework Translation -framework Vision -framework NaturalLanguage -framework Security -framework ServiceManagement \
+xcrun swiftc -O -swift-version 5 -target "$(uname -m)-apple-macos14.0" -framework AppKit -framework ScreenCaptureKit -framework Carbon -framework SwiftUI -framework Translation -framework Vision -framework NaturalLanguage -framework Security -framework ServiceManagement -framework IOKit -framework CoreAudio \
   "${preview_sources[@]}" Tests/TranslationBenchmarkWindowTests.swift -o .build/translation-benchmark-window-tests
 .build/translation-benchmark-window-tests
-xcrun swiftc -O -swift-version 5 -target "$(uname -m)-apple-macos14.0" -framework AppKit -framework ScreenCaptureKit -framework Carbon -framework SwiftUI -framework Translation -framework Vision -framework NaturalLanguage -framework Security -framework ServiceManagement \
+xcrun swiftc -O -swift-version 5 -target "$(uname -m)-apple-macos14.0" -framework AppKit -framework ScreenCaptureKit -framework Carbon -framework SwiftUI -framework Translation -framework Vision -framework NaturalLanguage -framework Security -framework ServiceManagement -framework IOKit -framework CoreAudio \
   "${preview_sources[@]}" Tests/InPlaceOverlayTests.swift -o .build/inplace-overlay-tests
 .build/inplace-overlay-tests
-xcrun swiftc -O -swift-version 5 -target "$(uname -m)-apple-macos14.0" -framework AppKit -framework ScreenCaptureKit -framework Carbon -framework SwiftUI -framework Translation -framework Vision -framework NaturalLanguage -framework Security -framework ServiceManagement \
+xcrun swiftc -O -swift-version 5 -target "$(uname -m)-apple-macos14.0" -framework AppKit -framework ScreenCaptureKit -framework Carbon -framework SwiftUI -framework Translation -framework Vision -framework NaturalLanguage -framework Security -framework ServiceManagement -framework IOKit -framework CoreAudio \
   "${preview_sources[@]}" Tests/CaptureResultTests.swift -o .build/capture-result-tests
 .build/capture-result-tests
 .build/capture-result-tests --real
-xcrun swiftc -O -swift-version 5 -target "$(uname -m)-apple-macos14.0" -framework AppKit -framework ScreenCaptureKit -framework Carbon -framework SwiftUI -framework Translation -framework Vision -framework NaturalLanguage -framework Security -framework ServiceManagement \
+xcrun swiftc -O -swift-version 5 -target "$(uname -m)-apple-macos14.0" -framework AppKit -framework ScreenCaptureKit -framework Carbon -framework SwiftUI -framework Translation -framework Vision -framework NaturalLanguage -framework Security -framework ServiceManagement -framework IOKit -framework CoreAudio \
   "${preview_sources[@]}" Tests/TranslationTextCopyTests.swift -o .build/translation-text-copy-tests
 .build/translation-text-copy-tests
-xcrun swiftc -O -swift-version 5 -target "$(uname -m)-apple-macos14.0" -framework AppKit -framework ScreenCaptureKit -framework Carbon -framework SwiftUI -framework Translation -framework Vision -framework NaturalLanguage -framework Security -framework ServiceManagement \
+xcrun swiftc -O -swift-version 5 -target "$(uname -m)-apple-macos14.0" -framework AppKit -framework ScreenCaptureKit -framework Carbon -framework SwiftUI -framework Translation -framework Vision -framework NaturalLanguage -framework Security -framework ServiceManagement -framework IOKit -framework CoreAudio \
   "${preview_sources[@]}" Tests/PinnedImageTests.swift -o .build/pinned-image-tests
 .build/pinned-image-tests
-xcrun swiftc -O -swift-version 5 -target "$(uname -m)-apple-macos14.0" -framework AppKit -framework ScreenCaptureKit -framework Carbon -framework SwiftUI -framework Translation -framework Vision -framework NaturalLanguage -framework Security -framework ServiceManagement \
+xcrun swiftc -O -swift-version 5 -target "$(uname -m)-apple-macos14.0" -framework AppKit -framework ScreenCaptureKit -framework Carbon -framework SwiftUI -framework Translation -framework Vision -framework NaturalLanguage -framework Security -framework ServiceManagement -framework IOKit -framework CoreAudio \
   "${preview_sources[@]}" Tests/StickyNotesTests.swift -o .build/sticky-notes-tests
 .build/sticky-notes-tests
+xcrun swiftc -O -swift-version 5 -target "$(uname -m)-apple-macos14.0" -framework AppKit -framework CoreAudio -framework CoreGraphics -framework IOKit \
+  Sources/Appearance.swift Sources/DisplayControl.swift Sources/DisplayControlUI.swift Tests/DisplayControlTests.swift -o .build/display-control-tests
+.build/display-control-tests
+xcrun swiftc -O -swift-version 5 -target "$(uname -m)-apple-macos14.0" -framework AppKit -framework Carbon -framework CoreGraphics -framework IOKit -framework Security -framework Speech \
+  Sources/Appearance.swift Sources/ClipboardCapture.swift RemoteControl/HostSources/*.swift Tests/RemoteControlTests.swift -o .build/remote-control-tests
+.build/remote-control-tests
+xcrun clang -O2 -fobjc-arc -arch "$(uname -m)" -mmacosx-version-min=14.0 \
+  -c RemoteControl/Helper/VirtualDisplayBridge.m -o .build/test-virtual-display-bridge.o
+xcrun swiftc -O -swift-version 5 -target "$(uname -m)-apple-macos14.0" \
+  -import-objc-header RemoteControl/Helper/VirtualDisplayBridge.h \
+  -framework AppKit -framework ApplicationServices -framework AVFoundation -framework CoreGraphics -framework IOKit -framework Network -framework Security -framework Speech \
+  RemoteControl/Helper/HelperCore.swift RemoteControl/Helper/KeyCodeMapper.swift RemoteControl/Helper/DisplayAndPrivacy.swift RemoteControl/Helper/InputInjector.swift RemoteControl/Helper/LocalSpeechRecognizer.swift RemoteControl/Helper/SunshineManager.swift RemoteControl/Helper/OfficeCompanionServer.swift RemoteControl/Helper/Tests/HelperCoreTests.swift .build/test-virtual-display-bridge.o -o .build/remote-helper-core-tests
+.build/remote-helper-core-tests

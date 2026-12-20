@@ -1,0 +1,1750 @@
+import Foundation
+import CoreGraphics
+import AVFoundation
+import CryptoKit
+
+// MARK: - 极简零依赖测试运行器
+
+private var totalAssertions = 0
+private var failedAssertions = 0
+
+private func expect(_ condition: @autoclosure () -> Bool, _ message: String, file: String = #file, line: Int = #line) {
+    totalAssertions += 1
+    if !condition() {
+        failedAssertions += 1
+        fputs("FAIL [\(URL(fileURLWithPath: file).lastPathComponent):\(line)] \(message)\n", stderr)
+    }
+}
+
+private func expectEqual<T: Equatable>(_ actual: T, _ expected: T, _ message: String, file: String = #file, line: Int = #line) {
+    totalAssertions += 1
+    if actual != expected {
+        failedAssertions += 1
+        fputs("FAIL [\(URL(fileURLWithPath: file).lastPathComponent):\(line)] \(message) | expected=\(expected) actual=\(actual)\n", stderr)
+    }
+}
+
+private func makeTempDir(_ prefix: String) -> URL {
+    let dir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("\(prefix)-\(ProcessInfo.processInfo.processIdentifier)-\(UUID().uuidString.prefix(8))", isDirectory: true)
+    try! FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    return dir
+}
+
+private func posixPermissions(of path: String) -> Int? {
+    guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+          let perms = attrs[.posixPermissions] as? NSNumber else {
+        return nil
+    }
+    return perms.intValue & 0o777
+}
+
+private func httpRequestSync(
+    url: URL,
+    method: String = "GET",
+    token: String? = nil,
+    body: Data? = nil,
+    contentType: String = "application/json"
+) -> (status: Int, data: Data) {
+    var req = URLRequest(url: url)
+    req.httpMethod = method
+    req.timeoutInterval = 3.0
+    if let token {
+        req.setValue(token, forHTTPHeaderField: "X-SC-Token")
+    }
+    if let body {
+        req.httpBody = body
+        req.setValue(contentType, forHTTPHeaderField: "Content-Type")
+    }
+    let sem = DispatchSemaphore(value: 0)
+    var outStatus = -1
+    var outData = Data()
+    URLSession.shared.dataTask(with: req) { data, resp, _ in
+        if let http = resp as? HTTPURLResponse {
+            outStatus = http.statusCode
+        }
+        if let data {
+            outData = data
+        }
+        sem.signal()
+    }.resume()
+    _ = sem.wait(timeout: .now() + 3.5)
+    return (outStatus, outData)
+}
+
+// MARK: - 1. UnicodeChunker 测试
+
+private func testUnicodeChunker() {
+    expectEqual(UnicodeChunker.chunk("").count, 0, "空串应返回空数组")
+
+    let samples = [
+        "你好，世界！ScreenClip 远程控制测试——支持中英文、全角标点《》【】！",
+        "发送火箭🚀和全家福👨‍👩‍👧‍👦还有罕见字𠮷𠮷𠮷测试分块拼接还原！",
+        "123456789012345🚀abcdef",
+        "👨‍👩‍👧‍👦👨‍👩‍👧‍👦👨‍👩‍👧‍👦🚀🚀🚀"
+    ]
+
+    for sample in samples {
+        let chunks = UnicodeChunker.chunk(sample, maxUTF16CodeUnits: 16)
+        expect(!chunks.isEmpty, "非空样本应产生至少 1 块: \(sample)")
+        var rebuiltUnits: [UInt16] = []
+        for (idx, chunk) in chunks.enumerated() {
+            expect(chunk.count >= 1 && chunk.count <= 16, "样本第 \(idx) 块长度应在 1...16 之间")
+            expect(!UnicodeChunker.containsIsolatedSurrogate(chunk), "样本第 \(idx) 块绝不能包含孤立代理对")
+            rebuiltUnits.append(contentsOf: chunk)
+        }
+        let rebuilt = String(utf16CodeUnits: rebuiltUnits, count: rebuiltUnits.count)
+        expectEqual(rebuilt, sample, "分块拼接后应 100% 还原原文")
+    }
+
+    let boundaryChunks = UnicodeChunker.chunk("123456789012345🚀abcdef", maxUTF16CodeUnits: 16)
+    expectEqual(boundaryChunks.count, 2, "边界样本应切为 2 块")
+    expectEqual(boundaryChunks[0].count, 15, "第 16 位遇到高代理时应回退到 15 码元")
+    expectEqual(String(utf16CodeUnits: boundaryChunks[1], count: boundaryChunks[1].count), "🚀abcdef", "第 2 块应以完整 🚀 开头")
+
+    // String.count 撤回计数核对（Emoji 计 1 个字符簇，绝不按 UTF-16 多删）
+    let voiceResp = CompanionVoiceEndResponse(ok: true, text: "你好🚀世界")
+    expectEqual(voiceResp.charCount, 5, "CompanionVoiceEndResponse.charCount 必须严格按 Swift String.count 计数")
+}
+
+// MARK: - 2. W3CKeyMap 与高危键拦截测试
+
+private func testW3CKeyMap() {
+    expectEqual(W3CKeyMap.keyCode(for: "KeyA"), 0x00, "KeyA -> 0x00")
+    expectEqual(W3CKeyMap.keyCode(for: "KeyV"), 0x09, "KeyV -> 0x09")
+    expectEqual(W3CKeyMap.keyCode(for: "Enter"), 0x24, "Enter -> 0x24")
+    expectEqual(W3CKeyMap.keyCode(for: "Backspace"), 0x33, "Backspace -> 0x33")
+    expectEqual(W3CKeyMap.keyCode(for: "Escape"), 0x35, "Escape -> 0x35")
+    expectEqual(W3CKeyMap.keyCode(for: "ArrowLeft"), 0x7B, "ArrowLeft -> 0x7B")
+    expectEqual(W3CKeyMap.keyCode(for: "ArrowRight"), 0x7C, "ArrowRight -> 0x7C")
+    expectEqual(W3CKeyMap.keyCode(for: "a"), 0x00, "单字符别名 a -> 0x00")
+
+    expect(W3CKeyMap.isBlockedSystemShortcut(code: "Power"), "Power 必须拦截")
+    expect(W3CKeyMap.isBlockedSystemShortcut(code: "Sleep"), "Sleep 必须拦截")
+    expect(W3CKeyMap.isBlockedSystemShortcut(code: "LockScreen"), "LockScreen 必须拦截")
+    expect(W3CKeyMap.isBlockedSystemShortcut(code: "KeyQ", modifiers: ["ctrl", "cmd"]), "Ctrl+Cmd+Q 锁屏必须拦截")
+    expect(W3CKeyMap.isBlockedSystemShortcut(code: "KeyQ", modifiers: ["shift", "cmd"]), "Shift+Cmd+Q 注销必须拦截")
+
+    expect(!W3CKeyMap.isBlockedSystemShortcut(code: "KeyC", modifiers: ["cmd"]), "Cmd+C 不应拦截")
+    expect(!W3CKeyMap.isBlockedSystemShortcut(code: "KeyV", modifiers: ["shift", "cmd"]), "⇧⌘V 不应拦截")
+    expect(W3CKeyMap.isScreenClipClipboardHotkey(code: "KeyV", modifiers: ["shift", "cmd"]), "应识别 ⇧⌘V")
+    expect(!W3CKeyMap.isScreenClipClipboardHotkey(code: "KeyV", modifiers: ["cmd"]), "不应误判普通 ⌘V")
+    expect(W3CKeyMap.isHostIPCAction("screenclip_clipboard"), "screenclip_clipboard 应走主进程 IPC")
+    expect(!W3CKeyMap.isHostIPCAction("space_left"), "space_left 不应误判为主进程 IPC")
+}
+
+// MARK: - 3. 8 档分辨率白名单、Token 持久化与 10 次失败限流测试
+
+private func testResolutionsAndAuthLimiter() {
+    let expectedResolutions = [
+        "1152x648", "1280x720", "1440x810", "1536x864",
+        "1680x945", "1920x1080", "2048x1152", "2560x1440"
+    ]
+    expectEqual(CompanionResolutionOption.whitelistLabels, expectedResolutions, "8 档分辨率必须与 /api/status 契约 100% 一致")
+    expectEqual(CompanionResolutionOption.validated(width: 1152, height: 648)?.label, "1152x648", "1152x648 应通过白名单")
+    expectEqual(CompanionResolutionOption.validated(width: 1680, height: 945)?.label, "1680x945", "1680x945 应通过白名单")
+    expectEqual(CompanionResolutionOption.validated(width: 2560, height: 1440)?.label, "2560x1440", "2560x1440 应通过白名单")
+    expect(CompanionResolutionOption.validated(width: 1920, height: 1200) == nil, "非 16:9 1920x1200 必须拦截")
+    expect(CompanionResolutionOption.validated(width: 0, height: 0) == nil, "零宽高必须拦截")
+
+    // Token 持久化与 0600 权限
+    let dir = makeTempDir("sc-token-test")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let tokenURL = dir.appendingPathComponent("companion-token")
+    let store = CompanionTokenStore(fileURL: tokenURL)
+
+    let firstToken = store.loadOrCreate()
+    expectEqual(firstToken.count, 8, "默认配对码应为 8 位")
+    expectEqual(posixPermissions(of: tokenURL.path), 0o600, "companion-token 文件权限必须为 0600")
+    expectEqual(store.loadOrCreate(), firstToken, "重复 loadOrCreate 必须稳定复用同一配对码")
+    let regen = try! store.regenerate()
+    expectEqual(regen.count, 8, "刷新后配对码仍为 8 位")
+    expectEqual(store.readExisting(), regen, "刷新后磁盘配对码应更新")
+
+    // 鉴权器：错 1..9 返回 unauthorized，第 10 次触发临时限流，冷却期后恢复
+    let limiter = CompanionAuthLimiter(token: "ABCD2345", maxFailedAttempts: 10, lockoutDurationSeconds: 60.0)
+    expectEqual(limiter.verify(headerToken: "abcd2345", now: 100.0), .authorized, "合法 token（大小写不敏感）应放行")
+    for attempt in 1...9 {
+        let res = limiter.verify(headerToken: "WRONG000", now: 100.0 + Double(attempt))
+        expectEqual(res, .unauthorized(remainingAttempts: 10 - attempt), "第 \(attempt) 次错误应返回 unauthorized")
+    }
+    let tenth = limiter.verify(headerToken: "WRONG000", now: 110.0)
+    expectEqual(tenth, .rateLimited(retryAfterSeconds: 60), "连续第 10 次错误必须触发 60s 临时限流")
+    // 限流期间即使携带正确 token 仍被锁定保护
+    expectEqual(limiter.verify(headerToken: "ABCD2345", now: 130.0), .rateLimited(retryAfterSeconds: 40), "冷却期内必须维持限流保护")
+    // 冷却期过后恢复正常认证
+    expectEqual(limiter.verify(headerToken: "ABCD2345", now: 171.0), .authorized, "冷却期结束后正确 token 应恢复放行")
+}
+
+// MARK: - 4. KeyCodeMapper 全 95 个可打印 ASCII 字符硬件键码映射自测
+
+private func testKeyCodeMapperAll95ASCII() {
+    let report = KeyCodeMapper.runUnitTests()
+    for err in report.errors {
+        expect(false, err)
+    }
+    expectEqual(report.failed, 0, "KeyCodeMapper 全 95 可打印 ASCII 字符映射必须零失败")
+    expect(report.passed >= 220, "KeyCodeMapper 内置断言数量应完整执行（实际 \(report.passed)）")
+    expectEqual(KeyCodeMapper.keyCodeShiftLeft, 0x38, "ShiftLeft 硬件键码应为 0x38")
+    expectEqual(KeyCodeMapper.keyCodeReturn, 0x24, "Return 硬件键码应为 0x24")
+}
+
+// MARK: - 5. 有序 PCM16 语音队列与二进制解码测试
+
+private func testOrderedPCMQueueAndDecoder() {
+    var q = OrderedPCMChunkQueue()
+    let c0 = Data([0x01, 0x00, 0x02, 0x00])
+    let c1 = Data([0x03, 0x00, 0x04, 0x00])
+    let c2 = Data([0x05, 0x00, 0x06, 0x00])
+    let c4 = Data([0x09, 0x00, 0x0A, 0x00])
+
+    // 乱序到达：先到 seq=1 -> 暂存
+    expectEqual(q.enqueue(seq: 1, data: c1).count, 0, "seq=1 提前到达应暂存等待 seq=0")
+    expectEqual(q.pendingCount, 1, "缓冲区应有 1 片")
+    // 再到 seq=0 -> 连续吐出 [c0, c1]
+    expectEqual(q.enqueue(seq: 0, data: c0), [c0, c1], "seq=0 到达后应按序释放 [c0, c1]")
+    // 重复旧包 seq=0 -> 忽略
+    expectEqual(q.enqueue(seq: 0, data: c0).count, 0, "重复旧包 seq=0 应去重忽略")
+    // 正常 seq=2
+    expectEqual(q.enqueue(seq: 2, data: c2), [c2], "seq=2 应立即直通")
+    // 尾包跳号 seq=4（假设 seq=3 丢失），结束时 flushRemainingInOrder 绝不丢尾包 c4
+    expectEqual(q.enqueue(seq: 4, data: c4).count, 0, "跳号 seq=4 暂存")
+    expectEqual(q.flushRemainingInOrder(), [c4], "结束冲刷必须按序吐出剩余尾包 c4，绝不丢尾")
+    expectEqual(q.pendingCount, 0, "冲刷后缓冲清空")
+
+    // 原始二进制 PCM16 解码测试（16kHz mono 100 帧 = 200 字节）
+    var pcmBytes = Data(capacity: 200)
+    for i in 0..<100 {
+        let sample = Int16(i * 100)
+        pcmBytes.append(UInt8(truncatingIfNeeded: sample))
+        pcmBytes.append(UInt8(truncatingIfNeeded: sample >> 8))
+    }
+    if let decoded = try? PCM16AudioHelper.decodeRawPCM16ToFloatBuffer(data: pcmBytes, sampleRate: 16000, channels: 1) {
+        expectEqual(decoded.byteCount, 200, "PCM16 原始字节数应为 200")
+        expectEqual(Int(decoded.buffer.frameLength), 100, "PCM16 帧数应为 100")
+        expect(abs(decoded.durationSeconds - 0.00625) < 0.0001, "100 帧 @16kHz 时长应为 6.25ms")
+    } else {
+        expect(false, "合法 PCM16 二进制解码失败")
+    }
+
+    // 奇数字节必须拒绝
+    do {
+        _ = try PCM16AudioHelper.decodeRawPCM16ToFloatBuffer(data: Data([0x01, 0x02, 0x03]), sampleRate: 16000)
+        expect(false, "奇数字节 PCM16 必须抛出 unalignedPCM16")
+    } catch let err as PCM16AudioHelper.DecodeError {
+        expectEqual(err, .unalignedPCM16, "奇数字节错误码应为 unalignedPCM16")
+    } catch {
+        expect(false, "错误类型不符合预期")
+    }
+}
+
+// MARK: - 6. RestoreBaselineState 与 NDJSON IPC 编解码测试
+
+private func testRestoreBaselineAndIPC() {
+    let encoder = JSONEncoder()
+    let decoder = JSONDecoder()
+
+    let baseline = RestoreBaselineState(
+        displayID: 3,
+        originalMode: DisplayModeSpec(width: 1920, height: 1080, pixelWidth: 3840, pixelHeight: 2160, refreshRate: 120.0, isHiDPI: true),
+        originalDDCBrightness: 7,
+        originalDDCContrast: 50,
+        originalDDCRedGain: 50,
+        originalDDCGreenGain: 49,
+        originalDDCBlueGain: 49,
+        standbyMode: .off,
+        recordedAt: 1734567890.0
+    )
+    if let data = try? encoder.encode(baseline),
+       let decoded = try? decoder.decode(RestoreBaselineState.self, from: data) {
+        expectEqual(decoded, baseline, "5 通道 DDC 基线 JSON 往返一致")
+    } else {
+        expect(false, "RestoreBaselineState 往返失败")
+    }
+
+    let legacyJSON = """
+    {"displayID":3,"originalDDCBrightness":10,"originalMode":{"height":1080,"isHiDPI":true,"pixelHeight":2160,"pixelWidth":3840,"refreshRate":120,"width":1920},"recordedAt":1734567890,"standbyMode":"off"}
+    """
+    if let legacy = try? decoder.decode(RestoreBaselineState.self, from: Data(legacyJSON.utf8)) {
+        expectEqual(legacy.originalDDCBrightness, 10, "旧版基线亮度兼容解码正确")
+        expect(legacy.originalDDCContrast == nil && legacy.originalDDCRedGain == nil, "旧版缺省通道应兼容解码为 nil")
+    } else {
+        expect(false, "旧版基线 JSON 解码失败")
+    }
+
+    let hostMsg = HostToHelperIPCMessage(
+        type: "submit_sunshine_pin",
+        companionPort: 19450,
+        companionToken: "ABCD2345",
+        enableSunshine: true,
+        defaultDDCDim: true,
+        defaultBlackout: false,
+        pin: "4829"
+    )
+    if let line = try? NDJSONCodec.encodeLine(hostMsg),
+       let decoded = try? NDJSONCodec.decodeLine(HostToHelperIPCMessage.self, from: Data(line.dropLast())) {
+        expectEqual(decoded, hostMsg, "HostToHelperIPCMessage NDJSON 往返一致")
+    } else {
+        expect(false, "HostToHelperIPCMessage 往返失败")
+    }
+
+    let helperMsg = HelperToHostIPCMessage(
+        type: "status",
+        pid: 1234,
+        companionPort: 19450,
+        sunshineInstalled: true,
+        sunshineRunning: true,
+        displayPreset: "landscape_1152",
+        ddcDimmed: true,
+        blackoutEnabled: false,
+        virtualPortrait: false
+    )
+    if let line = try? NDJSONCodec.encodeLine(helperMsg),
+       let decoded = try? NDJSONCodec.decodeLine(HelperToHostIPCMessage.self, from: Data(line.dropLast())) {
+        expectEqual(decoded, helperMsg, "HelperToHostIPCMessage NDJSON 往返一致")
+    } else {
+        expect(false, "HelperToHostIPCMessage 往返失败")
+    }
+}
+
+// MARK: - 7. SunshineManager 隔离配置、-0 PIN 写入与强杀清理测试（用隔离 Mock 脚本实跑）
+
+private func testSunshineManagerLifecycle() {
+    let dir = makeTempDir("sc-sunshine-mgr")
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    // 7.1 未安装路径应给出清晰中文引导错误而不崩溃
+    let missingMgr = SunshineManager(executablePath: dir.appendingPathComponent("NoSuchSunshine").path, configDirectoryURL: dir.appendingPathComponent("cfg-missing"))
+    expect(!missingMgr.isInstalled, "不存在的可执行文件 isInstalled 应为 false")
+    do {
+        try missingMgr.start()
+        expect(false, "未安装 Sunshine 时 start() 必须抛出 notInstalled")
+    } catch let err as SunshineManagerError {
+        if case .notInstalled = err {
+            expect(err.localizedDescription.contains("Sunshine"), "未安装错误应包含中文安装引导")
+        } else {
+            expect(false, "错误类型应为 notInstalled")
+        }
+    } catch {
+        expect(false, "捕获到非预期错误")
+    }
+
+    // 7.2 创建本地 Mock 可执行脚本验证 -0 参数、隔离配置 0700/0600、stdin PIN 写入与 stop() 彻底清理
+    let pinCaptureFile = dir.appendingPathComponent("captured-pin.txt")
+    let argsCaptureFile = dir.appendingPathComponent("captured-args.txt")
+    let mockScriptURL = dir.appendingPathComponent("mock-sunshine.sh")
+    let scriptBody = [
+        "#!/bin/sh",
+        "printf '%s\\n' \"$@\" > \"\(argsCaptureFile.path)\"",
+        "while IFS= read -r line; do",
+        "  printf '%s\\n' \"$line\" >> \"\(pinCaptureFile.path)\"",
+        "done",
+        "sleep 30"
+    ].joined(separator: "\n") + "\n"
+    try! scriptBody.write(to: mockScriptURL, atomically: true, encoding: .utf8)
+    try! FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: mockScriptURL.path)
+
+    let cfgDir = dir.appendingPathComponent("sunshine-isolated")
+    let mgr = SunshineManager(executablePath: mockScriptURL.path, configDirectoryURL: cfgDir)
+    expect(mgr.isInstalled, "Mock 可执行脚本应被识别为已安装")
+
+    try! mgr.start()
+    expect(mgr.isRunning, "start() 后 SunshineManager 应处于运行态")
+    expect(mgr.processIdentifier != nil, "运行态应暴露子进程 PID")
+    expectEqual(posixPermissions(of: cfgDir.path), 0o700, "隔离配置目录权限必须为 0700")
+    expectEqual(posixPermissions(of: mgr.configFileURL.path), 0o600, "sunshine.conf 权限必须为 0600")
+    let confText = (try? String(contentsOf: mgr.configFileURL, encoding: .utf8)) ?? ""
+    expect(confText.contains("sunshine_name = ScreenClip-Mac"), "sunshine.conf 应包含 ScreenClip-Mac")
+    expect(confText.contains("address_family = both"), "sunshine.conf 必须开启 address_family = both 支持 IPv4+IPv6 双栈")
+    expect(confText.contains("min_log_level = info"), "sunshine.conf 应包含 min_log_level = info")
+    expect(confText.contains("file_apps = \(mgr.appsFileURL.path)"), "sunshine.conf 应指向隔离 apps.json")
+
+    // 非法 PIN 拦截
+    do {
+        try mgr.submitPairingPIN("12ab")
+        expect(false, "非 4 位数字 PIN 必须拦截")
+    } catch let err as SunshineManagerError {
+        expectEqual(err, .invalidPIN, "非法 PIN 应返回 invalidPIN")
+    } catch {
+        expect(false, "错误类型不符合预期")
+    }
+
+    // 合法 4 位 PIN 经 -0 stdin 管道送达
+    try! mgr.submitPairingPIN("5927")
+    var capturedPIN = ""
+    let pinDeadline = Date().addingTimeInterval(1.5)
+    while capturedPIN.isEmpty && Date() < pinDeadline {
+        usleep(20_000)
+        capturedPIN = ((try? String(contentsOf: pinCaptureFile, encoding: .utf8)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    expectEqual(capturedPIN, "5927", "4 位 PIN 码必须通过 stdin 管道准确送达 Sunshine -0 进程")
+    let capturedArgs = (try? String(contentsOf: argsCaptureFile, encoding: .utf8)) ?? ""
+    expect(capturedArgs.contains("-0") && capturedArgs.contains(mgr.configFileURL.path), "启动参数必须含 -0 与隔离 sunshine.conf 路径")
+
+    // stop() 彻底终止进程
+    let runningPID = mgr.processIdentifier!
+    mgr.stop()
+    expect(!mgr.isRunning, "stop() 后 isRunning 必须为 false")
+    expect(kill(runningPID, 0) != 0, "stop() 后子进程必须被彻底终止，零残留")
+
+    // 7.3 日志观测器单测（64 行上限 + 缺录屏权限识别 + 就绪态识别）
+    let logMgr = SunshineManager(executablePath: mockScriptURL.path, configDirectoryURL: dir.appendingPathComponent("cfg-log"))
+    expect(!logMgr.isReady && !logMgr.screenCapturePermissionMissing, "初始态 isReady 与 screenCapturePermissionMissing 必须为 false")
+    for idx in 1...70 {
+        logMgr.ingestLogLine("Info: sample line #\(idx)")
+    }
+    expectEqual(logMgr.recentLogLines.count, 64, "日志环形缓冲必须严格上限 64 行")
+    expectEqual(logMgr.recentLogLines.first, "Info: sample line #7", "超出 64 行应丢弃最早日志")
+    logMgr.ingestLogLine("Warning: No screen capture permission granted")
+    expect(logMgr.screenCapturePermissionMissing, "必须实时识别 No screen capture permission")
+    logMgr.ingestLogLine("Info: Successfully registered DNS service")
+    expect(logMgr.isReady, "必须实时识别 Successfully registered DNS service 为就绪态")
+
+    let logMgr2 = SunshineManager(executablePath: mockScriptURL.path, configDirectoryURL: dir.appendingPathComponent("cfg-log-2"))
+    logMgr2.ingestLogLine("Info: Starting main loop")
+    expect(logMgr2.isReady, "必须实时识别 Starting main loop 为就绪态")
+}
+
+// MARK: - 7.5 真实 /Applications/Sunshine.app 隔离启停与 PIN 管道实测（消灭 Mock 假绿灯）
+
+private func testRealSunshineBinaryIsolatedLifecycle() {
+    let realPath = SunshineManager.defaultExecutablePath
+    guard FileManager.default.isExecutableFile(atPath: realPath) else {
+        print("SKIP real Sunshine binary test (not installed at \(realPath))")
+        return
+    }
+
+    let dir = makeTempDir("sc-real-sunshine-test")
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let cfgDir = dir.appendingPathComponent("sunshine-isolated", isDirectory: true)
+    let mgr = SunshineManager(executablePath: realPath, configDirectoryURL: cfgDir, hostName: "ScreenClip-Test")
+    expect(mgr.isInstalled, "真实 Sunshine.app 必须被识别为已安装")
+
+    do {
+        try mgr.start()
+    } catch {
+        expect(false, "真实 Sunshine 隔离启动失败：\(error.localizedDescription)")
+        return
+    }
+
+    let pid = mgr.processIdentifier ?? 0
+    expect(pid > 0, "真实 Sunshine 启动后应返回有效 PID")
+
+    // 等待收到就绪日志或至少收到真实启动日志（最长 5 秒，覆盖首次自动生成 cert/pkey 的耗时）
+    let deadline = Date().addingTimeInterval(5.0)
+    while Date() < deadline {
+        if mgr.isReady {
+            break
+        }
+        if !mgr.isRunning && !mgr.recentLogLines.isEmpty {
+            break
+        }
+        usleep(50_000)
+    }
+
+    let logs = mgr.recentLogLines
+    expect(!logs.isEmpty, "真实 Sunshine 必须产生可观测的 stdout/stderr 启动日志")
+
+    // 若真实进程存活，验证向 -0 stdin 管道写入测试 PIN 码不报错
+    var pinWriteOK = false
+    if mgr.isRunning {
+        do {
+            try mgr.submitPairingPIN("1234")
+            pinWriteOK = true
+        } catch {
+            expect(false, "向真实 Sunshine -0 stdin 写入测试 PIN 失败：\(error.localizedDescription)")
+        }
+        expect(pinWriteOK, "真实 Sunshine 运行时写入测试 PIN 应成功")
+    }
+
+    let observedReady = mgr.isReady
+    let observedPermMissing = mgr.screenCapturePermissionMissing
+
+    // 无条件彻底终止并验证 0 进程残留
+    mgr.stop()
+    expect(!mgr.isRunning, "真实 Sunshine stop() 后 isRunning 必须为 false")
+    if pid > 0 {
+        expect(kill(pid, 0) != 0, "真实 Sunshine stop() 后进程必须彻底退出（kill(pid,0) != 0），零残留")
+    }
+
+    print("REAL SUNSHINE ISOLATED TEST: pid=\(pid) logLines=\(logs.count) isReady=\(observedReady) permMissing=\(observedPermMissing) pinWriteOK=\(pinWriteOK) stoppedCleanly=true")
+}
+
+private func testSunshineOrphanProcessCleanup() {
+    let dir = makeTempDir("sc-sunshine-orphan")
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let cfgDir = dir.appendingPathComponent("sun-cfg")
+    let mockBin = dir.appendingPathComponent("mock-sunshine-orphan.sh")
+    let script = [
+        "#!/bin/sh",
+        "printf 'Starting main loop\\n'",
+        "sleep 30"
+    ].joined(separator: "\n") + "\n"
+    try! script.write(to: mockBin, atomically: true, encoding: .utf8)
+    try! FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: mockBin.path)
+
+    let mgr = SunshineManager(executablePath: mockBin.path, configDirectoryURL: cfgDir)
+    let confURL = try! mgr.prepareIsolatedConfiguration()
+
+    // 手动模拟一个持有同一 sunshine.conf 路径的孤儿进程
+    let orphanProc = Process()
+    orphanProc.executableURL = mockBin
+    orphanProc.arguments = ["-0", confURL.path]
+    orphanProc.standardOutput = Pipe()
+    orphanProc.standardError = Pipe()
+    try! orphanProc.run()
+    let orphanPID = orphanProc.processIdentifier
+    defer {
+        if orphanProc.isRunning {
+            kill(orphanPID, SIGKILL)
+        }
+    }
+    usleep(80_000)
+    expect(kill(orphanPID, 0) == 0, "模拟孤儿进程应处于运行状态")
+
+    // 调用 start() 必须先自动精准清理同配置孤儿进程，再启动新的托管进程
+    try! mgr.start()
+    defer { mgr.stop() }
+
+    let waitDead = Date().addingTimeInterval(1.0)
+    while orphanProc.isRunning && Date() < waitDead {
+        usleep(20_000)
+    }
+    expect(!orphanProc.isRunning, "SunshineManager.start() 必须在拉起新进程前清理同配置孤儿进程")
+    expect(mgr.isRunning, "新托管进程应正常启动")
+    expect(mgr.processIdentifier != orphanPID, "新托管进程 PID 必须不同于已清理的孤儿 PID")
+}
+
+private func testCustomCursorlessSunshineSelectionAndConfig() {
+    let dir = makeTempDir("sc-sunshine-custom")
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let fm = FileManager.default
+    let fakeHome = dir.appendingPathComponent("home", isDirectory: true)
+    let envCustomBin = dir.appendingPathComponent("env-override/ScreenClipSunshine.app/Contents/MacOS/Sunshine", isDirectory: false)
+    let appSupportBin = fakeHome.appendingPathComponent("Library/Application Support/ScreenClip/ScreenClipSunshine.app/Contents/MacOS/Sunshine", isDirectory: false)
+    let devRepoBin = fakeHome.appendingPathComponent("project/tools/screenclip-sunshine/dist/ScreenClipSunshine.app/Contents/MacOS/Sunshine", isDirectory: false)
+    let officialBin = dir.appendingPathComponent("Sunshine.app/Contents/MacOS/Sunshine", isDirectory: false)
+
+    for target in [envCustomBin, appSupportBin, devRepoBin, officialBin] {
+        try! fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+    }
+
+    let stubScript = "#!/bin/sh\nexit 0\n"
+    try! stubScript.write(to: officialBin, atomically: true, encoding: .utf8)
+    try! fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: officialBin.path)
+
+    // 1) 所有自定义版候选均不存在时，必须自动回退官方路径
+    let fallbackChosen = SunshineManager.resolvePreferredExecutablePath(
+        candidatePaths: [envCustomBin.path, appSupportBin.path, devRepoBin.path],
+        fallbackPath: officialBin.path
+    )
+    expectEqual(fallbackChosen, officialBin.path, "自定义版不存在时必须回退官方路径")
+
+    let officialMgr = SunshineManager(
+        executablePath: officialBin.path,
+        configDirectoryURL: dir.appendingPathComponent("cfg-official")
+    )
+    expectEqual(officialMgr.supportsCursorSuppression, false, "官方版 supportsCursorSuppression 必须为 false")
+    let officialConfURL = try! officialMgr.prepareIsolatedConfiguration()
+    let officialConf = (try? String(contentsOf: officialConfURL, encoding: .utf8)) ?? ""
+    expect(!officialConf.contains("capture_cursor"), "官方版 sunshine.conf 绝不能写入未知项 capture_cursor")
+    let officialCtrl = OfficeCompanionController(sunshineManager: officialMgr, hardwareActionsEnabled: false)
+    expectEqual(officialCtrl.currentStatusResponse().cursorHiddenInStream, false, "官方版 /api/status cursorHiddenInStream 必须为 false")
+
+    // 2) 开发仓候选就位 -> 命中第 4 级
+    try! stubScript.write(to: devRepoBin, atomically: true, encoding: .utf8)
+    try! fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: devRepoBin.path)
+    let chosenDev = SunshineManager.resolvePreferredExecutablePath(
+        candidatePaths: [envCustomBin.path, appSupportBin.path, devRepoBin.path],
+        fallbackPath: officialBin.path
+    )
+    expectEqual(chosenDev, devRepoBin.path, "开发仓自定义无光标版存在时应优先于官方回退")
+
+    // 3) Application Support 候选就位 -> 优先于开发仓候选
+    try! stubScript.write(to: appSupportBin, atomically: true, encoding: .utf8)
+    try! fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: appSupportBin.path)
+    let chosenAppSupport = SunshineManager.resolvePreferredExecutablePath(
+        candidatePaths: [envCustomBin.path, appSupportBin.path, devRepoBin.path],
+        fallbackPath: officialBin.path
+    )
+    expectEqual(chosenAppSupport, appSupportBin.path, "Application Support 候选应优先于开发仓候选")
+
+    // 4) 环境变量 SCREENCLIP_SUNSHINE_PATH 就位 -> 拥有最高优先级
+    try! stubScript.write(to: envCustomBin, atomically: true, encoding: .utf8)
+    try! fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: envCustomBin.path)
+    let envCandidates = SunshineManager.customCandidatePaths(
+        homeDirectoryURL: fakeHome,
+        environment: [SunshineManager.customPathEnvironmentKey: envCustomBin.path]
+    )
+    expectEqual(envCandidates.first, envCustomBin.path, "环境变量 SCREENCLIP_SUNSHINE_PATH 必须排在候选第 1 位")
+    expect(envCandidates.contains(SunshineManager.applicationsCustomExecutablePath), "候选列表必须包含 /Applications/ScreenClipSunshine.app")
+    expect(envCandidates.contains(appSupportBin.path), "候选列表必须包含 Application Support 路径")
+    expect(envCandidates.contains(devRepoBin.path), "候选列表必须包含 home 下的开发仓相对路径")
+    let chosenEnv = SunshineManager.resolvePreferredExecutablePath(
+        fallbackPath: officialBin.path,
+        homeDirectoryURL: fakeHome,
+        environment: [SunshineManager.customPathEnvironmentKey: envCustomBin.path]
+    )
+    expectEqual(chosenEnv, envCustomBin.path, "环境变量指定的可执行自定义版必须拥有最高优先级")
+
+    let customMgr = SunshineManager(
+        executablePath: chosenEnv,
+        configDirectoryURL: dir.appendingPathComponent("cfg-custom")
+    )
+    expectEqual(customMgr.supportsCursorSuppression, true, "自定义无光标版 supportsCursorSuppression 必须为 true")
+    let customConfURL = try! customMgr.prepareIsolatedConfiguration()
+    let customConf = (try? String(contentsOf: customConfURL, encoding: .utf8)) ?? ""
+    expect(customConf.contains("capture_cursor = false"), "自定义无光标版 sunshine.conf 必须写入 capture_cursor = false")
+    let customCtrl = OfficeCompanionController(sunshineManager: customMgr, hardwareActionsEnabled: false)
+    expectEqual(customCtrl.currentStatusResponse().cursorHiddenInStream, true, "自定义无光标版 /api/status cursorHiddenInStream 必须为 true")
+
+    // 5) 旧 JSON（缺 cursorHiddenInStream）向后兼容解码
+    let legacyStatusJSON = Data("""
+    {"ok":true,"sunshineRunning":false,"sunshineInstalled":true,"displayPreset":"original","ddcDimmed":false,"blackoutEnabled":false,"virtualPortrait":false,"resolutions":["1152x648"],"hostName":"ScreenClip-Mac"}
+    """.utf8)
+    if let legacy = try? JSONDecoder().decode(CompanionStatusResponse.self, from: legacyStatusJSON) {
+        expectEqual(legacy.cursorHiddenInStream, nil, "缺省 cursorHiddenInStream 的旧状态 JSON 应平滑解码为 nil")
+    } else {
+        expect(false, "旧版 CompanionStatusResponse JSON 应兼容解码")
+    }
+}
+
+private func testArm64DDCSingleChannelAndVerification() {
+    // 场景 A：纯 VCP 0x10 单通道 + 写后 120ms 回读校验 + 正常压暗/恢复
+    var currentBrightness = 65
+    var seenReadVCPs: [UInt8] = []
+    var seenWriteVCPs: [UInt8] = []
+    var sleeps: [UInt32] = []
+    var resolveCount = 0
+
+    let transportA = Arm64DDCTransport(
+        resolveService: {
+            resolveCount += 1
+            return NSObject()
+        },
+        readVCP: { _, vcp in
+            seenReadVCPs.append(vcp)
+            guard vcp == 0x10 else { return nil }
+            return (current: currentBrightness, max: 100)
+        },
+        writeVCP: { _, vcp, val in
+            seenWriteVCPs.append(vcp)
+            guard vcp == 0x10 else { return false }
+            currentBrightness = Int(val)
+            return true
+        },
+        sleepMicroseconds: { us in
+            sleeps.append(us)
+        }
+    )
+
+    let ddcA = Arm64DDCController(transport: transportA)
+    let snap = ddcA.snapshotOriginalLevelsIfNeeded()
+    expectEqual(snap.supported, true, "DDC 快照应识别支持外接屏")
+    expectEqual(snap.brightness, 65, "DDC 应快照原亮度 65")
+    expectEqual(snap.contrast, nil, "绝不读写对比度 0x12，快照 contrast 必须为 nil")
+    expectEqual(snap.redGain, nil, "绝不读写红增益 0x16")
+    expectEqual(snap.greenGain, nil, "绝不读写绿增益 0x18")
+    expectEqual(snap.blueGain, nil, "绝不读写蓝增益 0x1A")
+
+    let dimRes = ddcA.dimToZeroVerified()
+    expect(dimRes.ok && dimRes.supported, "压暗 VCP 0x10 经回读校验应成功")
+    expectEqual(dimRes.originalBrightness, 65, "压暗后应保留原亮度快照 65")
+    expectEqual(currentBrightness, 0, "压暗后当前亮度应为 0")
+    expectEqual(ddcA.isDimmedState, true, "压暗后 isDimmedState 应为 true")
+    expect(sleeps.contains(120_000), "写入后必须等待 120ms 再回读验证")
+
+    // 重复在当前亮度为 0 时再次压暗，绝不能把 0 覆写成原亮度快照
+    let dimAgain = ddcA.dimToZeroVerified()
+    expect(dimAgain.ok, "重复压暗应幂等成功")
+    expectEqual(ddcA.savedBrightnessSnapshot, 65, "重复压暗绝不能用 0 覆写原亮度快照 65")
+
+    let restoredA = ddcA.restoreOriginalBrightness()
+    expect(restoredA, "恢复原亮度经回读校验应成功")
+    expectEqual(currentBrightness, 65, "恢复后当前亮度应回到 65")
+    expectEqual(ddcA.isDimmedState, false, "恢复成功后应清空 isDimmedState")
+    expectEqual(ddcA.savedBrightnessSnapshot, nil, "恢复成功后应清空原亮度快照")
+
+    // 场景 A2：手机滑块调亮度（setBrightnessVerified 35 -> 0 -> 退出恢复原亮度 65，仅写 0x10）
+    let setMid = ddcA.setBrightnessVerified(35)
+    expect(setMid.ok && setMid.supported, "手机滑块调亮度 35 应回读验证成功")
+    expectEqual(setMid.brightness, 35, "返回值应为 35")
+    expectEqual(currentBrightness, 35, "面板当前亮度应为 35")
+    expectEqual(ddcA.savedBrightnessSnapshot, 65, "首次调亮度必须快照原亮度 65")
+    expectEqual(ddcA.isDimmedState, false, "非零亮度下 isDimmedState 应为 false")
+
+    let setZero = ddcA.setBrightnessVerified(0)
+    expect(setZero.ok && setZero.brightness == 0, "手机滑块拖至 0 应成功")
+    expectEqual(ddcA.isDimmedState, true, "亮度拖至 0 时 isDimmedState 应同步为 true")
+    expectEqual(ddcA.savedBrightnessSnapshot, 65, "拖至 0 绝不能覆写原亮度快照 65")
+
+    let restoredAfterSlider = ddcA.restoreOriginalBrightness()
+    expect(restoredAfterSlider, "退出远控必须将手机调节过的亮度精确还原回原值 65")
+    expectEqual(currentBrightness, 65, "还原后亮度必须回到 65")
+    expectEqual(ddcA.savedBrightnessSnapshot, nil, "还原成功后快照应清空")
+
+    let forbiddenVCPs: Set<UInt8> = [0x12, 0x16, 0x18, 0x1A]
+    expect(seenReadVCPs.allSatisfy { $0 == 0x10 } && !seenReadVCPs.isEmpty, "DDC 读取只能触碰 VCP 0x10")
+    expect(seenWriteVCPs.allSatisfy { $0 == 0x10 } && !seenWriteVCPs.isEmpty, "DDC 写入只能触碰 VCP 0x10")
+    expect(seenWriteVCPs.allSatisfy { !forbiddenVCPs.contains($0) }, "DDC 严禁写入 0x12/0x16/0x18/0x1A")
+
+    // 场景 B：初始亮度为 0 时绝不把 0 覆写成原亮度快照
+    let zeroBrightnessDDC = Arm64DDCController(transport: Arm64DDCTransport(
+        resolveService: { NSObject() },
+        readVCP: { _, vcp in vcp == 0x10 ? (0, 100) : nil },
+        writeVCP: { _, vcp, _ in vcp == 0x10 },
+        sleepMicroseconds: { _ in }
+    ))
+    let zeroSnap = zeroBrightnessDDC.snapshotOriginalLevelsIfNeeded()
+    expectEqual(zeroSnap.brightness, nil, "当前亮度为 0 时绝不能把 0 记为原始亮度快照")
+    let zeroDim = zeroBrightnessDDC.dimToZeroVerified()
+    expect(zeroDim.ok, "亮度已是 0 时压暗回读应匹配成功")
+    expectEqual(zeroBrightnessDDC.savedBrightnessSnapshot, nil, "亮度为 0 时 dimToZero 绝不能把 0 写入快照")
+
+    // 场景 C：写后回读不符 -> 清缓存重绑退避重试（支持 ±1 误差）；全部失败保留快照供下次重试
+    var panelBrightness = 72
+    var writeAttempts = 0
+    var resolveAttempts = 0
+    var failAllRestoreWrites = true
+
+    let flakyDDC = Arm64DDCController(transport: Arm64DDCTransport(
+        resolveService: {
+            resolveAttempts += 1
+            return NSObject()
+        },
+        readVCP: { _, vcp in
+            guard vcp == 0x10 else { return nil }
+            return (panelBrightness, 100)
+        },
+        writeVCP: { _, vcp, val in
+            guard vcp == 0x10 else { return false }
+            writeAttempts += 1
+            if val == 0 {
+                panelBrightness = 0
+                return true
+            }
+            if failAllRestoreWrites {
+                // 模拟 I2C 漏包：返回 true 但面板实际亮度仍卡在 0
+                return true
+            }
+            // 模拟第 1 次仍漏包，第 2 次写入成功且回读在 ±1 误差内（71 vs 72）
+            if writeAttempts == 5 {
+                return true
+            }
+            panelBrightness = Int(val) - 1
+            return true
+        },
+        sleepMicroseconds: { _ in }
+    ))
+
+    expect(flakyDDC.dimToZeroVerified().ok, "flakyDDC 初始压暗应成功")
+    expectEqual(flakyDDC.savedBrightnessSnapshot, 72, "flakyDDC 应快照原亮度 72")
+    let resolveBeforeRestore = resolveAttempts
+    let failedRestore = flakyDDC.restoreOriginalBrightness()
+    expectEqual(failedRestore, false, "连续 3 次回读均卡在 0 时恢复必须返回 false")
+    expectEqual(writeAttempts, 4, "1 次压暗 + 3 次恢复重试应共写 4 次 VCP 0x10")
+    expect(resolveAttempts > resolveBeforeRestore, "回读校验失败必须清理 cachedService 并重新解析服务")
+    expectEqual(flakyDDC.isDimmedState, true, "恢复失败必须保留 didDimBrightness=true，绝不静默清空")
+    expectEqual(flakyDDC.savedBrightnessSnapshot, 72, "恢复失败必须保留原亮度快照 72 供后续重试")
+
+    // 通信恢复后再次调用 restoreOriginalBrightness：第 1 次漏包、第 2 次回读 71（±1 误差内）应判定成功并清空快照
+    failAllRestoreWrites = false
+    let recoveredRestore = flakyDDC.restoreOriginalBrightness()
+    expectEqual(recoveredRestore, true, "重试后回读值 71 在目标 72 的 ±1 容差内应判定恢复成功")
+    expectEqual(flakyDDC.isDimmedState, false, "真正恢复后应清空 isDimmedState")
+    expectEqual(flakyDDC.savedBrightnessSnapshot, nil, "真正恢复后应清空原亮度快照")
+
+    // 场景 D：无外接 DDC 显示器时安全不报错
+    let noDDC = Arm64DDCController(transport: Arm64DDCTransport(
+        resolveService: { nil },
+        readVCP: { _, _ in nil },
+        writeVCP: { _, _, _ in false },
+        sleepMicroseconds: { _ in }
+    ))
+    let noDDCRes = noDDC.dimToZeroVerified()
+    expect(!noDDCRes.ok && !noDDCRes.supported, "不支持 DDC 时 dimToZeroVerified 必须诚实返回 ok=false, supported=false")
+    expectEqual(noDDC.restoreOriginalBrightness(), true, "不支持 DDC 时恢复应安全返回 true")
+
+    // 场景 E：模拟切分辨率后 DisplayPort 重握手期（1–2s）：
+    // - 压暗阶段前 3 次发现/读取失败，第 4 次成功读出原亮度 15 并成功写 0 + 回读验证通过；
+    // - 恢复阶段前 2 次重握手失败，第 3 次成功发现并还原至 15 + 回读验证通过；
+    // - 手机调光阶段前 2 次重握手失败，第 3 次成功写入 35。
+    var dpBrightness = 15
+    var dpFailRemaining = 3
+    var dpSleeps: [UInt32] = []
+    var dpWrittenVCPs: [UInt8] = []
+    let dpHandshakeDDC = Arm64DDCController(transport: Arm64DDCTransport(
+        resolveService: {
+            if dpFailRemaining > 0 {
+                dpFailRemaining -= 1
+                // 混合模拟前 2 次找不到 IOAVService、第 3 次服务存在但 I2C 读失败
+                if dpFailRemaining >= 1 {
+                    return nil
+                }
+            }
+            return NSObject()
+        },
+        readVCP: { _, vcp in
+            guard vcp == 0x10 else { return nil }
+            if dpFailRemaining == 0 && dpSleeps.count < 3 && dpBrightness == 15 && dpWrittenVCPs.isEmpty {
+                // 第 3 次 resolve 返回了服务但读 I2C 失败（模拟链路刚起未就绪）
+                return nil
+            }
+            return (dpBrightness, 100)
+        },
+        writeVCP: { _, vcp, val in
+            dpWrittenVCPs.append(vcp)
+            guard vcp == 0x10 else { return false }
+            dpBrightness = Int(val)
+            return true
+        },
+        sleepMicroseconds: { us in
+            dpSleeps.append(us)
+        }
+    ))
+
+    let dpDimRes = dpHandshakeDDC.dimToZeroVerified()
+    expect(dpDimRes.ok && dpDimRes.supported, "切分辨率重握手期前 3 次失败后，第 4 次必须成功压暗至 0")
+    expectEqual(dpDimRes.originalBrightness, 15, "第 4 次读出的原亮度 15 必须被快照保护")
+    expectEqual(dpBrightness, 0, "压暗后真实亮度应为 0")
+    expectEqual(dpHandshakeDDC.isDimmedState, true, "重握手压暗成功后 isDimmedState 应为 true")
+    expect(dpSleeps.filter { $0 == 300_000 }.count == 3, "前 3 次重握手失败必须按 300ms 间隔退避重试 3 次")
+
+    // 模拟切回原分辨率后前 2 次重握手失败，第 3 次恢复亮度 15 成功
+    dpFailRemaining = 2
+    let dpRestoreSleepsBefore = dpSleeps.count
+    let dpRestoreOK = dpHandshakeDDC.restoreOriginalBrightness()
+    expectEqual(dpRestoreOK, true, "切回原分辨率前 2 次重握手失败后，第 3 次必须成功还原原亮度 15")
+    expectEqual(dpBrightness, 15, "恢复后真实亮度必须回到 15")
+    expectEqual(dpHandshakeDDC.isDimmedState, false, "恢复成功后应清空 isDimmedState")
+    expectEqual(dpHandshakeDDC.savedBrightnessSnapshot, nil, "恢复成功后应清空原亮度快照")
+    expect(dpSleeps.count > dpRestoreSleepsBefore, "恢复重握手失败期必须执行退避等待")
+
+    // 模拟手机滑块调亮度遇到前 2 次重握手失败，第 3 次成功设值 35
+    dpFailRemaining = 2
+    let dpSetMid = dpHandshakeDDC.setBrightnessVerified(35)
+    expect(dpSetMid.ok && dpSetMid.brightness == 35, "setBrightnessVerified 在重握手期前 2 次失败后应在第 3 次成功设值 35")
+    expectEqual(dpBrightness, 35, "面板亮度应更新为 35")
+    expectEqual(dpHandshakeDDC.savedBrightnessSnapshot, 15, "调光时应快照原亮度 15")
+    expect(dpWrittenVCPs.allSatisfy { $0 == 0x10 } && !dpWrittenVCPs.isEmpty, "重握手重试全程绝不能写入除 0x10 以外的任何 VCP")
+}
+
+// MARK: - 8. OfficeCompanionServer 真实本地 HTTP/1.1 全路由端到端集成测试
+
+private func testOfficeCompanionServerEndToEnd() {
+    let dir = makeTempDir("sc-companion-e2e")
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    // 启动带隔离 Mock Sunshine 的无硬件副作用控制器
+    let pinFile = dir.appendingPathComponent("pin.txt")
+    let mockBin = dir.appendingPathComponent("mock-sun.sh")
+    let script = [
+        "#!/bin/sh",
+        "printf 'Starting main loop\\n'",
+        "while IFS= read -r l; do",
+        "  printf '%s' \"$l\" > \"\(pinFile.path)\"",
+        "done",
+        "sleep 30"
+    ].joined(separator: "\n") + "\n"
+    try! script.write(to: mockBin, atomically: true, encoding: .utf8)
+    try! FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: mockBin.path)
+
+    let sunMgr = SunshineManager(executablePath: mockBin.path, configDirectoryURL: dir.appendingPathComponent("sun-cfg"))
+    try! sunMgr.start()
+    defer { sunMgr.stop() }
+
+    let token = "TEST8899"
+    let logURL = dir.appendingPathComponent("companion-last.log")
+    let ctrl = OfficeCompanionController(sunshineManager: sunMgr, hardwareActionsEnabled: false)
+    let server = OfficeCompanionServer(
+        port: 0,
+        token: token,
+        controller: ctrl,
+        maxAuthFailures: 10,
+        lockoutSeconds: 30,
+        logFileURL: logURL
+    )
+    let boundPort = try! server.start()
+    defer { server.stop() }
+    expect(boundPort > 0, "OfficeCompanionServer 应成功绑定本地端口")
+
+    func endpoint(_ path: String) -> URL {
+        URL(string: "http://127.0.0.1:\(boundPort)\(path)")!
+    }
+
+    // 1) 无 Token -> 401
+    let noAuth = httpRequestSync(url: endpoint("/api/status"), method: "GET", token: nil)
+    expectEqual(noAuth.status, 401, "未带 X-SC-Token 必须返回 401")
+
+    // 2) 合法 GET /api/status -> 200 且 9 个字段齐全
+    let statusRes = httpRequestSync(url: endpoint("/api/status"), method: "GET", token: token)
+    expectEqual(statusRes.status, 200, "合法 GET /api/status 应返回 200")
+    if let st = try? JSONDecoder().decode(CompanionStatusResponse.self, from: statusRes.data) {
+        expectEqual(st.ok, true, "status.ok 应为 true")
+        expectEqual(st.sunshineRunning, true, "status.sunshineRunning 应为 true")
+        expectEqual(st.sunshineInstalled, true, "status.sunshineInstalled 应为 true")
+        expect(st.accessibilityGranted != nil, "status.accessibilityGranted 必须实时透传")
+        expect(st.speechAvailable != nil, "status.speechAvailable 必须实时透传")
+        expectEqual(st.resolutions.count, 8, "status.resolutions 应返回 8 档白名单")
+        expectEqual(st.hostName, "ScreenClip-Mac", "status.hostName 应为 ScreenClip-Mac")
+    } else {
+        expect(false, "GET /api/status 响应 JSON 解码失败")
+    }
+
+    // 3) POST /api/resolution（预设 + 合法 custom + 非法 custom 拦截 + 返回字段完整性 + 失败必返 500 绝不假报 200 + 并发串行互斥）
+    let resLandscape = httpRequestSync(url: endpoint("/api/resolution"), method: "POST", token: token, body: Data("{\"preset\":\"landscape_1152\"}".utf8))
+    expectEqual(resLandscape.status, 200, "POST /api/resolution landscape_1152 应返回 200")
+    if let dict = try? JSONSerialization.jsonObject(with: resLandscape.data) as? [String: Any] {
+        expectEqual(dict["ok"] as? Bool, true, "成功切换 ok 应为 true")
+        expectEqual(dict["displayPreset"] as? String, "landscape_1152", "displayPreset 应为 landscape_1152")
+        expectEqual(dict["width"] as? Int, 1152, "landscape_1152 width 应为 1152")
+        expectEqual(dict["height"] as? Int, 648, "landscape_1152 height 应为 648")
+        expectEqual(dict["switched"] as? Bool, true, "landscape_1152 switched 字段必须存在且为 true")
+        expectEqual(dict["virtualPortrait"] as? Bool, false, "landscape_1152 virtualPortrait 应为 false")
+        expectEqual(dict["sunshineRestarted"] as? Bool, false, "非虚拟屏切换 sunshineRestarted 应为 false")
+    } else {
+        expect(false, "POST /api/resolution landscape_1152 响应 JSON 解析失败")
+    }
+
+    // 3.0 虚拟竖屏开启与关闭必须自动重启托管 Sunshine（验证 PID 变化与 sunshineRestarted=true）
+    let pidBeforeVirtual = sunMgr.processIdentifier ?? -1
+    expect(pidBeforeVirtual > 0, "进入虚拟竖屏前 Mock Sunshine 应在运行")
+    let resVirtual = httpRequestSync(url: endpoint("/api/resolution"), method: "POST", token: token, body: Data("{\"preset\":\"virtual_portrait\"}".utf8))
+    expectEqual(resVirtual.status, 200, "POST /api/resolution virtual_portrait 应返回 200")
+    if let vDict = try? JSONSerialization.jsonObject(with: resVirtual.data) as? [String: Any] {
+        expectEqual(vDict["virtualPortrait"] as? Bool, true, "virtual_portrait 应标记 virtualPortrait=true")
+        expectEqual(vDict["sunshineRestarted"] as? Bool, true, "激活虚拟竖屏后必须返回 sunshineRestarted=true")
+    } else {
+        expect(false, "POST /api/resolution virtual_portrait 响应 JSON 解析失败")
+    }
+    let pidAfterVirtual = sunMgr.processIdentifier ?? -1
+    expect(pidAfterVirtual > 0 && pidAfterVirtual != pidBeforeVirtual, "激活虚拟竖屏必须真正重启 Sunshine 进程（新旧 PID 不同）")
+    expect(kill(pidBeforeVirtual, 0) != 0, "旧 Sunshine 进程在重启后必须已退出")
+
+    // 从虚拟竖屏切回物理分辨率也必须自动重启 Sunshine
+    let resExitVirtual = httpRequestSync(url: endpoint("/api/resolution"), method: "POST", token: token, body: Data("{\"preset\":\"landscape_1152\"}".utf8))
+    expectEqual(resExitVirtual.status, 200, "退出虚拟竖屏切回 landscape_1152 应返回 200")
+    if let evDict = try? JSONSerialization.jsonObject(with: resExitVirtual.data) as? [String: Any] {
+        expectEqual(evDict["virtualPortrait"] as? Bool, false, "切回物理屏后 virtualPortrait 应为 false")
+        expectEqual(evDict["sunshineRestarted"] as? Bool, true, "退出虚拟竖屏恢复物理屏必须返回 sunshineRestarted=true")
+    } else {
+        expect(false, "退出虚拟竖屏响应 JSON 解析失败")
+    }
+    let pidAfterExitVirtual = sunMgr.processIdentifier ?? -1
+    expect(pidAfterExitVirtual > 0 && pidAfterExitVirtual != pidAfterVirtual, "退出虚拟竖屏必须再次重启 Sunshine 绑定物理屏")
+
+    let resCustomOK = httpRequestSync(url: endpoint("/api/resolution"), method: "POST", token: token, body: Data("{\"preset\":\"custom\",\"width\":1680,\"height\":945}".utf8))
+    expectEqual(resCustomOK.status, 200, "POST /api/resolution custom 1680x945 应返回 200")
+    if let cDict = try? JSONSerialization.jsonObject(with: resCustomOK.data) as? [String: Any] {
+        expectEqual(cDict["sunshineRestarted"] as? Bool, false, "物理屏之间切换不应无谓重启 Sunshine")
+    }
+    let resCustomBad = httpRequestSync(url: endpoint("/api/resolution"), method: "POST", token: token, body: Data("{\"preset\":\"custom\",\"width\":9999,\"height\":5000}".utf8))
+    expectEqual(resCustomBad.status, 400, "非法自定义分辨率必须返回 400")
+
+    // 3.1 模拟物理切换失败（不触碰真实显示器）：必须返回 HTTP 500 且绝不假报 200
+    ctrl.simulatedResolutionHandler = { _, _, _ in
+        (switched: false, matched: false, width: 1920, height: 1080, cgError: 1004)
+    }
+    let resFailed = httpRequestSync(url: endpoint("/api/resolution"), method: "POST", token: token, body: Data("{\"preset\":\"portrait_1680\"}".utf8))
+    expectEqual(resFailed.status, 500, "物理分辨率切换未生效时必须返回 HTTP 500，绝不假报 200")
+    if let failDict = try? JSONSerialization.jsonObject(with: resFailed.data) as? [String: Any] {
+        expectEqual(failDict["ok"] as? Bool, false, "失败回执 ok 必须为 false")
+        expectEqual(failDict["error"] as? String, "display_mode_switch_failed", "失败回执 error 必须为 display_mode_switch_failed")
+        expectEqual(failDict["switched"] as? Bool, false, "失败回执 switched 必须为 false")
+        expectEqual(failDict["width"] as? Int, 1920, "失败回执应携带当前真实宽 1920")
+        expectEqual(failDict["height"] as? Int, 1080, "失败回执应携带当前真实高 1080")
+        let msg = failDict["message"] as? String ?? ""
+        expect(msg.contains("1920x1080") && msg.contains("cgError=1004"), "失败 message 必须包含真实宽高与 cgError 码")
+    } else {
+        expect(false, "失败回执 JSON 解析失败")
+    }
+
+    // 3.2 模拟已处于目标分辨率（alreadyMatched）：应返回 HTTP 200 且 switched=false
+    ctrl.simulatedResolutionHandler = { _, w, h in
+        (switched: false, matched: true, width: w ?? 1152, height: h ?? 648, cgError: 0)
+    }
+    let resAlready = httpRequestSync(url: endpoint("/api/resolution"), method: "POST", token: token, body: Data("{\"preset\":\"landscape_1152\"}".utf8))
+    expectEqual(resAlready.status, 200, "alreadyMatched 应返回 HTTP 200")
+    if let alreadyDict = try? JSONSerialization.jsonObject(with: resAlready.data) as? [String: Any] {
+        expectEqual(alreadyDict["ok"] as? Bool, true, "alreadyMatched ok 应为 true")
+        expectEqual(alreadyDict["switched"] as? Bool, false, "alreadyMatched switched 应为 false")
+        expectEqual(alreadyDict["width"] as? Int, 1152, "alreadyMatched width 应为 1152")
+        expectEqual(alreadyDict["height"] as? Int, 648, "alreadyMatched height 应为 648")
+    } else {
+        expect(false, "alreadyMatched 响应 JSON 解析失败")
+    }
+
+    // 3.3 并发两次 /api/resolution 串行防竞态验证（最大并发深度必须严格为 1）
+    let concLock = NSLock()
+    var activeCount = 0
+    var maxConcurrent = 0
+    ctrl.simulatedResolutionHandler = { _, w, h in
+        concLock.lock()
+        activeCount += 1
+        if activeCount > maxConcurrent { maxConcurrent = activeCount }
+        concLock.unlock()
+        usleep(80_000)
+        concLock.lock()
+        activeCount -= 1
+        concLock.unlock()
+        return (switched: true, matched: true, width: w ?? 1680, height: h ?? 945, cgError: 0)
+    }
+    let concGroup = DispatchGroup()
+    var concStatus1 = -1
+    var concStatus2 = -1
+    concGroup.enter()
+    DispatchQueue.global(qos: .userInitiated).async {
+        concStatus1 = httpRequestSync(url: endpoint("/api/resolution"), method: "POST", token: token, body: Data("{\"preset\":\"portrait_1680\"}".utf8)).status
+        concGroup.leave()
+    }
+    concGroup.enter()
+    DispatchQueue.global(qos: .userInitiated).async {
+        concStatus2 = httpRequestSync(url: endpoint("/api/resolution"), method: "POST", token: token, body: Data("{\"preset\":\"landscape_1152\"}".utf8)).status
+        concGroup.leave()
+    }
+    concGroup.wait()
+    expectEqual(concStatus1, 200, "并发请求 1 应返回 200")
+    expectEqual(concStatus2, 200, "并发请求 2 应返回 200")
+    expectEqual(maxConcurrent, 1, "并发 /api/resolution 必须严格串行互斥，最大并发度应为 1")
+    ctrl.simulatedResolutionHandler = nil
+
+    // 4) POST /api/space
+    expectEqual(httpRequestSync(url: endpoint("/api/space"), method: "POST", token: token, body: Data("{\"direction\":\"left\"}".utf8)).status, 200, "POST /api/space left 应返回 200")
+    expectEqual(httpRequestSync(url: endpoint("/api/space"), method: "POST", token: token, body: Data("{\"direction\":\"up\"}".utf8)).status, 400, "非法方向应返回 400")
+
+    // 5) POST /api/clipboard-history
+    expectEqual(httpRequestSync(url: endpoint("/api/clipboard-history"), method: "POST", token: token, body: Data("{}".utf8)).status, 200, "POST /api/clipboard-history 应返回 200")
+
+    // 6) POST /api/scroll
+    expectEqual(httpRequestSync(url: endpoint("/api/scroll"), method: "POST", token: token, body: Data("{\"dy\":-40,\"dx\":0}".utf8)).status, 200, "POST /api/scroll 应返回 200")
+
+    // 7) POST /api/mouse
+    expectEqual(httpRequestSync(url: endpoint("/api/mouse"), method: "POST", token: token, body: Data("{\"action\":\"right_click\"}".utf8)).status, 200, "POST /api/mouse right_click 应返回 200")
+    expectEqual(httpRequestSync(url: endpoint("/api/mouse"), method: "POST", token: token, body: Data("{\"action\":\"left_down\"}".utf8)).status, 200, "POST /api/mouse left_down 应返回 200")
+    expectEqual(httpRequestSync(url: endpoint("/api/mouse"), method: "POST", token: token, body: Data("{\"action\":\"invalid\"}".utf8)).status, 400, "非法鼠标动作应返回 400")
+
+    // 8) POST /api/key（普通输入/连退 200 + 高危锁屏快捷键 403 拦截）
+    expectEqual(httpRequestSync(url: endpoint("/api/key"), method: "POST", token: token, body: Data("{\"action\":\"text\",\"text\":\"你好🚀\"}".utf8)).status, 200, "POST /api/key text 应返回 200")
+    expectEqual(httpRequestSync(url: endpoint("/api/key"), method: "POST", token: token, body: Data("{\"action\":\"delete_chars\",\"count\":5}".utf8)).status, 200, "POST /api/key delete_chars 应返回 200")
+    expectEqual(httpRequestSync(url: endpoint("/api/key"), method: "POST", token: token, body: Data("{\"action\":\"shortcut\",\"key\":\"KeyQ\",\"modifiers\":[\"ctrl\",\"cmd\"]}".utf8)).status, 403, "高危锁屏热键 ⌃⌘Q 必须返回 403")
+
+    // 9) POST /api/privacy（方案 A：纯背光 DDC 压暗 + 手机调亮度 brightness + 安全忽略 blackout 固定 false + 并发串行互斥）
+    let privRes = httpRequestSync(url: endpoint("/api/privacy"), method: "POST", token: token, body: Data("{\"ddcDim\":true,\"blackout\":false}".utf8))
+    expectEqual(privRes.status, 200, "POST /api/privacy 应返回 200")
+    if let dict = try? JSONSerialization.jsonObject(with: privRes.data) as? [String: Any] {
+        expectEqual(dict["ddcDimmed"] as? Bool, true, "ddcDimmed 应为 true")
+        expectEqual(dict["blackoutEnabled"] as? Bool, false, "blackoutEnabled 应为 false")
+        expectEqual(dict["brightness"] as? Int, 0, "压暗后 brightness 应为 0")
+    } else {
+        expect(false, "POST /api/privacy 响应解析失败")
+    }
+
+    // 9.1 手机端通过 /api/privacy 传入 brightness=35（即使旧客户端带 blackout=true 也安全忽略并固定返回 blackoutEnabled=false）
+    let privBrightRes = httpRequestSync(url: endpoint("/api/privacy"), method: "POST", token: token, body: Data("{\"blackout\":true,\"brightness\":35}".utf8))
+    expectEqual(privBrightRes.status, 200, "POST /api/privacy brightness=35 应返回 200")
+    if let bDict = try? JSONSerialization.jsonObject(with: privBrightRes.data) as? [String: Any] {
+        expectEqual(bDict["ddcDimmed"] as? Bool, false, "brightness=35 时 ddcDimmed 应为 false")
+        expectEqual(bDict["blackoutEnabled"] as? Bool, false, "方案 A 停用软件黑窗，blackoutEnabled 必须固定返回 false")
+        expectEqual(bDict["brightness"] as? Int, 35, "回包应携带最新 brightness=35")
+    } else {
+        expect(false, "POST /api/privacy brightness=35 响应解析失败")
+    }
+
+    // GET /api/status 同步暴露当前 brightness=35 与 blackoutEnabled=false
+    let statusWithBright = httpRequestSync(url: endpoint("/api/status"), method: "GET", token: token)
+    if let stB = try? JSONDecoder().decode(CompanionStatusResponse.self, from: statusWithBright.data) {
+        expectEqual(stB.brightness, 35, "GET /api/status 必须返回当前 brightness=35")
+        expectEqual(stB.blackoutEnabled, false, "GET /api/status 中 blackoutEnabled 必须为 false")
+    } else {
+        expect(false, "GET /api/status 含 brightness 解码失败")
+    }
+
+    // 9.2 手机端将 brightness 拖到 0
+    let privZeroBright = httpRequestSync(url: endpoint("/api/privacy"), method: "POST", token: token, body: Data("{\"blackout\":false,\"brightness\":0}".utf8))
+    expectEqual(privZeroBright.status, 200, "POST /api/privacy brightness=0 应返回 200")
+    if let zDict = try? JSONSerialization.jsonObject(with: privZeroBright.data) as? [String: Any] {
+        expectEqual(zDict["ddcDimmed"] as? Bool, true, "brightness=0 时 ddcDimmed 应自动同步为 true")
+        expectEqual(zDict["blackoutEnabled"] as? Bool, false, "blackoutEnabled 应为 false")
+        expectEqual(zDict["brightness"] as? Int, 0, "回包应携带 brightness=0")
+    }
+
+    let privConcLock = NSLock()
+    var privActive = 0
+    var privMaxConcurrent = 0
+    ctrl.simulatedPrivacyHandler = { ddcDim, blackout in
+        privConcLock.lock()
+        privActive += 1
+        if privActive > privMaxConcurrent { privMaxConcurrent = privActive }
+        privConcLock.unlock()
+        usleep(60_000)
+        privConcLock.lock()
+        privActive -= 1
+        privConcLock.unlock()
+        return (ddcDim, blackout)
+    }
+    let privGroup = DispatchGroup()
+    var pStatus1 = -1
+    var pStatus2 = -1
+    privGroup.enter()
+    DispatchQueue.global(qos: .userInitiated).async {
+        pStatus1 = httpRequestSync(url: endpoint("/api/privacy"), method: "POST", token: token, body: Data("{\"ddcDim\":false}".utf8)).status
+        privGroup.leave()
+    }
+    privGroup.enter()
+    DispatchQueue.global(qos: .userInitiated).async {
+        pStatus2 = httpRequestSync(url: endpoint("/api/privacy"), method: "POST", token: token, body: Data("{\"ddcDim\":true,\"blackout\":false}".utf8)).status
+        privGroup.leave()
+    }
+    privGroup.wait()
+    expectEqual(pStatus1, 200, "并发 /api/privacy 1 应返回 200")
+    expectEqual(pStatus2, 200, "并发 /api/privacy 2 应返回 200")
+    expectEqual(privMaxConcurrent, 1, "并发 /api/privacy 必须严格串行互斥，最大并发度应为 1")
+    ctrl.simulatedPrivacyHandler = nil
+
+    // 9.5) POST /api/session/disconnect（未鉴权 401 + 非法 JSON 400 + stopRemote=false 不触发 + 默认/true 触发回调）
+    let discNoAuth = httpRequestSync(url: endpoint("/api/session/disconnect"), method: "POST", token: nil, body: Data("{\"stopRemote\":true}".utf8))
+    expectEqual(discNoAuth.status, 401, "未鉴权 POST /api/session/disconnect 必须返回 401")
+    let discBadJSON = httpRequestSync(url: endpoint("/api/session/disconnect"), method: "POST", token: token, body: Data("not-json".utf8))
+    expectEqual(discBadJSON.status, 400, "非法 JSON POST /api/session/disconnect 必须返回 400")
+
+    let discLock = NSLock()
+    var disconnectCallbackCount = 0
+    let discSem = DispatchSemaphore(value: 0)
+    ctrl.onClientRequestedDisconnect = {
+        discLock.lock()
+        disconnectCallbackCount += 1
+        discLock.unlock()
+        discSem.signal()
+    }
+
+    let discNoStop = httpRequestSync(url: endpoint("/api/session/disconnect"), method: "POST", token: token, body: Data("{\"stopRemote\":false}".utf8))
+    expectEqual(discNoStop.status, 200, "POST /api/session/disconnect stopRemote=false 应返回 200")
+    if let d0 = try? JSONSerialization.jsonObject(with: discNoStop.data) as? [String: Any] {
+        expectEqual(d0["ok"] as? Bool, true, "disconnect ok 应为 true")
+        expectEqual(d0["stopping"] as? Bool, false, "stopRemote=false 时 stopping 应为 false")
+    } else {
+        expect(false, "POST /api/session/disconnect stopRemote=false 响应解析失败")
+    }
+    usleep(180_000)
+    discLock.lock()
+    let countAfterFalse = disconnectCallbackCount
+    discLock.unlock()
+    expectEqual(countAfterFalse, 0, "stopRemote=false 时绝不应触发 onClientRequestedDisconnect")
+
+    // 空 body 默认 stopRemote=true，立即回 200 且 120ms 后触发回调
+    let discDefault = httpRequestSync(url: endpoint("/api/session/disconnect"), method: "POST", token: token, body: Data())
+    expectEqual(discDefault.status, 200, "空 body POST /api/session/disconnect 应返回 200")
+    if let d1 = try? JSONSerialization.jsonObject(with: discDefault.data) as? [String: Any] {
+        expectEqual(d1["ok"] as? Bool, true, "disconnect 默认 ok 应为 true")
+        expectEqual(d1["stopping"] as? Bool, true, "disconnect 默认 stopping 应为 true")
+    } else {
+        expect(false, "POST /api/session/disconnect 默认响应解析失败")
+    }
+    expect(discSem.wait(timeout: .now() + 1.5) == .success, "POST /api/session/disconnect 应在 120ms 后触发 onClientRequestedDisconnect 回调")
+
+    // 显式 stopRemote=true 同样返回 200 并触发回调
+    let discExplicit = httpRequestSync(url: endpoint("/api/session/disconnect"), method: "POST", token: token, body: Data("{\"stopRemote\":true}".utf8))
+    expectEqual(discExplicit.status, 200, "显式 stopRemote=true 应返回 200")
+    expect(discSem.wait(timeout: .now() + 1.5) == .success, "显式 stopRemote=true 必须触发 onClientRequestedDisconnect 回调")
+    discLock.lock()
+    let totalDiscCallbacks = disconnectCallbackCount
+    discLock.unlock()
+    expectEqual(totalDiscCallbacks, 2, "两次 stopRemote=true 应恰好触发 2 次回调")
+
+    // 确认已彻底移除无用的 /api/cursor 路由（返回 404）
+    let removedCursor = httpRequestSync(url: endpoint("/api/cursor"), method: "POST", token: token, body: Data("{\"hidden\":true}".utf8))
+    expectEqual(removedCursor.status, 404, "已清理的 /api/cursor 必须返回 404")
+
+    // 10) POST /api/voice/start -> /api/voice/chunk (原始 PCM 二进制) -> /api/voice/end
+    let vStart = httpRequestSync(url: endpoint("/api/voice/start"), method: "POST", token: token, body: Data("{}".utf8))
+    expectEqual(vStart.status, 200, "POST /api/voice/start 应返回 200")
+    let turnId = ((try? JSONSerialization.jsonObject(with: vStart.data) as? [String: Any])?["turnId"] as? String) ?? ""
+    expect(!turnId.isEmpty, "voice/start 必须返回非空 turnId")
+
+    let pcmSample = Data(repeating: 0, count: 640) // 20ms @ 16kHz Int16 mono
+    let vChunk = httpRequestSync(url: endpoint("/api/voice/chunk?turnId=\(turnId)&seq=0"), method: "POST", token: token, body: pcmSample, contentType: "application/octet-stream")
+    expectEqual(vChunk.status, 200, "POST /api/voice/chunk 原始 PCM 二进制流应返回 200")
+
+    let vEnd = httpRequestSync(url: endpoint("/api/voice/end?turnId=\(turnId)"), method: "POST", token: token, body: Data())
+    expectEqual(vEnd.status, 200, "POST /api/voice/end 应返回 200")
+    if let endDecoded = try? JSONDecoder().decode(CompanionVoiceEndResponse.self, from: vEnd.data) {
+        expectEqual(endDecoded.ok, true, "voice/end ok 应为 true")
+        expectEqual(endDecoded.charCount, endDecoded.text.count, "voice/end charCount 应等于 text.count")
+    } else {
+        expect(false, "POST /api/voice/end 解码失败")
+    }
+
+    // 11) POST /api/sunshine/pin -> 真实写到 Mock Sunshine stdin
+    let pinRes = httpRequestSync(url: endpoint("/api/sunshine/pin"), method: "POST", token: token, body: Data("{\"pin\":\"7391\"}".utf8))
+    expectEqual(pinRes.status, 200, "POST /api/sunshine/pin 合法 4 位 PIN 应返回 200")
+    var seenPIN = ""
+    let e2ePinDeadline = Date().addingTimeInterval(1.5)
+    while seenPIN.isEmpty && Date() < e2ePinDeadline {
+        usleep(20_000)
+        seenPIN = ((try? String(contentsOf: pinFile, encoding: .utf8)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    expectEqual(seenPIN, "7391", "Sunshine PIN 接口应真实将 7391 写入 Sunshine -0 stdin")
+
+    // 12) 连续 10 次错误 Token 触发 429 临时限流
+    for i in 1...9 {
+        let bad = httpRequestSync(url: endpoint("/api/status"), method: "GET", token: "BADTOKEN")
+        expectEqual(bad.status, 401, "第 \(i) 次错误 token 必须返回 401")
+    }
+    let locked = httpRequestSync(url: endpoint("/api/status"), method: "GET", token: "BADTOKEN")
+    expectEqual(locked.status, 429, "第 10 次错误 token 必须触发 429 临时限流")
+
+    // 13) 核验 companion-last.log 权限 0600、START/REQ 结构化脱敏行与零敏感泄露（PROTECT-3）
+    expectEqual(posixPermissions(of: logURL.path), 0o600, "companion-last.log 文件权限必须为 0600")
+    let logText = (try? String(contentsOf: logURL, encoding: .utf8)) ?? ""
+    expect(logText.contains("START port=\(boundPort) sunshineInstalled=true accessibility="), "日志必须包含脱敏 START 行与权限摘要")
+    expect(logText.contains("postEvent=") && logText.contains("speechAvailable="), "START 行必须包含 postEvent 与 speechAvailable")
+    expect(logText.contains("REQ method=GET path=/api/status status=401 err=unauthorized"), "日志必须记录 401 未授权请求")
+    expect(logText.contains("REQ method=GET path=/api/status status=200 err=none"), "日志必须记录 200 成功请求")
+    expect(logText.contains("REQ method=POST path=/api/resolution status=200 err=none preset=landscape_1152 switched=true dim=1152x648 sunshineRestarted=false"), "日志必须记录 /api/resolution 成功切换摘要与 sunshineRestarted")
+    expect(logText.contains("REQ method=POST path=/api/resolution status=200 err=none preset=virtual_portrait switched=true dim=540x1170 sunshineRestarted=true mainID="), "日志必须记录虚拟竖屏触发 sunshineRestarted=true 与 mainID")
+    expect(logText.contains(" vID="), "虚拟竖屏日志必须包含脱敏 vID 字段")
+    expect(logText.contains("REQ method=POST path=/api/resolution status=500 err=display_mode_switch_failed preset=portrait_1680 switched=false dim=1920x1080 sunshineRestarted=false"), "日志必须记录 /api/resolution 失败摘要与真实宽高")
+    expect(logText.contains("REQ method=POST path=/api/privacy status=200 err=none ddcDimmed=true blackout=false brightness=0"), "日志必须记录 /api/privacy 压暗状态与 brightness=0")
+    expect(logText.contains("REQ method=POST path=/api/privacy status=200 err=none ddcDimmed=false blackout=false brightness=35"), "日志必须记录 /api/privacy 调亮状态（方案 A 固定 blackout=false）与 brightness=35")
+    expect(logText.contains("REQ method=POST path=/api/session/disconnect status=200 err=none stopRemote=false"), "日志必须记录 /api/session/disconnect stopRemote=false 摘要")
+    expect(logText.contains("REQ method=POST path=/api/session/disconnect status=200 err=none stopRemote=true"), "日志必须记录 /api/session/disconnect stopRemote=true 摘要")
+    expect(logText.contains("REQ method=POST path=/api/key status=403 err=blocked_system_shortcut"), "日志必须记录 403 高危拦截请求")
+    expect(logText.contains("REQ method=GET path=/api/status status=429 err=rate_limited"), "日志必须记录 429 限流请求")
+    expect(!logText.contains(token), "日志严禁泄露 X-SC-Token 明文")
+    expect(!logText.contains("BADTOKEN"), "日志严禁泄露请求侧错误 token 原文")
+    expect(!logText.contains("你好🚀"), "日志严禁泄露键入文本原文")
+    expect(!logText.contains("7391"), "日志严禁泄露 Sunshine 配对 PIN 原文")
+}
+
+// MARK: - 13. 零紫点待命一键唤醒（POST /api/session/wake）+ 断开回归待命 + 无头虚拟横屏自动兜底测试
+
+private func testStandbyWakeDisconnectAndHeadlessVirtualLifecycle() {
+    let fm = FileManager.default
+    let tmpDir = fm.temporaryDirectory.appendingPathComponent("screenclip-standby-wake-\(UUID().uuidString)", isDirectory: true)
+    try? fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tmpDir) }
+
+    let mockBin = tmpDir.appendingPathComponent("mock-sunshine.sh")
+    let script = """
+    #!/bin/sh
+    echo "Info: Starting main loop"
+    echo "Info: Configuration UI available at [https://localhost:47990]"
+    trap 'exit 0' TERM INT
+    while true; do
+        sleep 0.1
+    done
+    """
+    try? Data(script.utf8).write(to: mockBin)
+    try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockBin.path)
+
+    let mgr = SunshineManager(executablePath: mockBin.path, configDirectoryURL: tmpDir.appendingPathComponent("conf", isDirectory: true))
+    let ctrl = OfficeCompanionController(sunshineManager: mgr, hostName: "Standby-Test-Mac", hardwareActionsEnabled: false)
+    let token = "WAKE7788"
+    let logURL = tmpDir.appendingPathComponent("companion-standby.log")
+    let server = OfficeCompanionServer(port: 0, token: token, controller: ctrl, logFileURL: logURL)
+    defer {
+        server.stop()
+        let sem = DispatchSemaphore(value: 0)
+        Task {
+            _ = await ctrl.shutdownAndRestore(reason: .hostShutdown)
+            sem.signal()
+        }
+        _ = sem.wait(timeout: .now() + 2.0)
+    }
+
+    guard let boundPort = try? server.start(), boundPort > 0 else {
+        expect(false, "待命测试伴随 HTTP 服务启动失败")
+        return
+    }
+    func endpoint(_ path: String) -> URL {
+        URL(string: "http://127.0.0.1:\(boundPort)\(path)")!
+    }
+
+    // 1) 进入零紫点轻量待命（enableSunshine=false, standbyModeEnabled=true）：0 录屏、0 紫点
+    let prepSem = DispatchSemaphore(value: 0)
+    Task {
+        let prep = await ctrl.prepareSession(
+            enableSunshine: false,
+            defaultDDCDim: false,
+            defaultBlackout: false,
+            standbyModeEnabled: true,
+            preventSystemSleepInStandby: true
+        )
+        expect(!prep.screenLocked, "待命初始化不应报锁屏")
+        expect(prep.sunshineError == nil, "待命初始化不应拉起 Sunshine 报错")
+        prepSem.signal()
+    }
+    _ = prepSem.wait(timeout: .now() + 2.0)
+
+    let stIdle = httpRequestSync(url: endpoint("/api/status"), method: "GET", token: token)
+    expectEqual(stIdle.status, 200, "待命态 GET /api/status 应返回 200")
+    if let s0 = try? JSONDecoder().decode(CompanionStatusResponse.self, from: stIdle.data) {
+        expectEqual(s0.standbyMode, true, "待命态 status.standbyMode 应为 true")
+        expectEqual(s0.sunshineRunning, false, "待命态 status.sunshineRunning 必须为 false（零紫点）")
+        expectEqual(s0.headlessVirtualActive, false, "待命态初始 headlessVirtualActive 应为 false")
+        expectEqual(s0.onlineDisplayCount, 1, "默认模拟在线物理屏数应为 1")
+    } else {
+        expect(false, "待命态 GET /api/status 解码失败")
+    }
+
+    // 2) POST /api/session/wake：未鉴权 401、非法 JSON 400、锁屏 423
+    let wakeNoAuth = httpRequestSync(url: endpoint("/api/session/wake"), method: "POST", token: nil, body: Data())
+    expectEqual(wakeNoAuth.status, 401, "未鉴权 POST /api/session/wake 必须返回 401")
+
+    let wakeBadJSON = httpRequestSync(url: endpoint("/api/session/wake"), method: "POST", token: token, body: Data("{bad".utf8))
+    expectEqual(wakeBadJSON.status, 400, "非法 JSON POST /api/session/wake 必须返回 400")
+
+    ctrl.simulatedScreenLocked = true
+    let wakeLocked = httpRequestSync(url: endpoint("/api/session/wake"), method: "POST", token: token, body: Data("{\"preset\":\"landscape_1152\"}".utf8))
+    expectEqual(wakeLocked.status, 423, "锁屏状态 POST /api/session/wake 必须返回 423 Locked")
+    expect(!mgr.isRunning, "锁屏拦截后绝不应启动 Sunshine")
+    ctrl.simulatedScreenLocked = false
+
+    // 3) 待命态一键唤醒 + 预切目标分辨率，以及二次唤醒幂等
+    let wake1 = httpRequestSync(url: endpoint("/api/session/wake"), method: "POST", token: token, body: Data("{\"preset\":\"portrait_1680\"}".utf8))
+    expectEqual(wake1.status, 200, "解锁态 POST /api/session/wake 应返回 200")
+    if let w1 = try? JSONSerialization.jsonObject(with: wake1.data) as? [String: Any] {
+        expectEqual(w1["ok"] as? Bool, true, "wake ok 应为 true")
+        expectEqual(w1["alreadyRunning"] as? Bool, false, "首次唤醒 alreadyRunning 应为 false")
+        expectEqual(w1["sunshineRunning"] as? Bool, true, "唤醒后 sunshineRunning 应为 true")
+        expectEqual(w1["displayPreset"] as? String, "portrait_1680", "唤醒应预切目标分辨率 portrait_1680")
+        expectEqual(w1["standbyMode"] as? Bool, true, "唤醒后仍应保留待命模式标记")
+    } else {
+        expect(false, "POST /api/session/wake 响应解析失败")
+    }
+    let pid1 = mgr.processIdentifier ?? 0
+    expect(pid1 > 0, "唤醒后应拿到有效 Sunshine PID")
+
+    let wakeIdem = httpRequestSync(url: endpoint("/api/session/wake"), method: "POST", token: token, body: Data())
+    expectEqual(wakeIdem.status, 200, "运行中幂等 POST /api/session/wake 应返回 200")
+    if let w2 = try? JSONSerialization.jsonObject(with: wakeIdem.data) as? [String: Any] {
+        expectEqual(w2["alreadyRunning"] as? Bool, true, "已运行幂等唤醒 alreadyRunning 应为 true")
+        expectEqual(w2["sunshineRunning"] as? Bool, true, "幂等唤醒 sunshineRunning 应保持 true")
+    } else {
+        expect(false, "幂等 POST /api/session/wake 响应解析失败")
+    }
+    expectEqual(mgr.processIdentifier ?? 0, pid1, "幂等唤醒不应重启正在运行的 Sunshine")
+
+    // 4) 待命态 POST /api/session/disconnect：仅停 Sunshine（0 紫点）、保留 Helper 在线继续服务
+    var hostDisconnectTriggered = 0
+    ctrl.onClientRequestedDisconnect = {
+        hostDisconnectTriggered += 1
+    }
+    let discStandby = httpRequestSync(url: endpoint("/api/session/disconnect"), method: "POST", token: token, body: Data("{\"stopRemote\":true}".utf8))
+    expectEqual(discStandby.status, 200, "待命态 POST /api/session/disconnect 应返回 200")
+    if let d = try? JSONSerialization.jsonObject(with: discStandby.data) as? [String: Any] {
+        expectEqual(d["ok"] as? Bool, true, "待命态 disconnect ok 应为 true")
+        expectEqual(d["stopping"] as? Bool, false, "待命态 disconnect 不退出 Helper，stopping 应为 false")
+        expectEqual(d["standby"] as? Bool, true, "待命态 disconnect 应标明 standby=true")
+    } else {
+        expect(false, "待命态 disconnect 响应解析失败")
+    }
+
+    let stopDeadline = Date().addingTimeInterval(2.0)
+    while mgr.isRunning && Date() < stopDeadline {
+        usleep(30_000)
+    }
+    expect(!mgr.isRunning, "待命态断开后必须立即彻底关闭托管 Sunshine（0 紫点）")
+    expect(Darwin.kill(pid1, 0) != 0, "旧 Sunshine 进程 PID 必须彻底退出（0 残留）")
+    expectEqual(hostDisconnectTriggered, 0, "待命态断开绝不应触发退出 Helper 的 onClientRequestedDisconnect")
+
+    let stAfterDisc = httpRequestSync(url: endpoint("/api/status"), method: "GET", token: token)
+    expectEqual(stAfterDisc.status, 200, "待命态断开后 Helper 必须继续在线响应 GET /api/status")
+    if let s1 = try? JSONDecoder().decode(CompanionStatusResponse.self, from: stAfterDisc.data) {
+        expectEqual(s1.standbyMode, true, "回归待命后 standbyMode 仍为 true")
+        expectEqual(s1.sunshineRunning, false, "回归待命后 sunshineRunning 为 false")
+        expectEqual(s1.displayPreset, "original", "回归待命后 displayPreset 应还原为 original")
+    } else {
+        expect(false, "回归待命后 GET /api/status 解码失败")
+    }
+
+    // 5) 无在线物理屏（显示器切信号源）：wake 自动激活 16:9 虚拟横屏兜底 + 跳过 DDC + 虚拟横屏切分辨率 + 断开销毁
+    ctrl.simulatedOnlinePhysicalDisplayCount = 0
+    let wakeHeadless = httpRequestSync(url: endpoint("/api/session/wake"), method: "POST", token: token, body: Data("{\"preset\":\"landscape_1152\"}".utf8))
+    expectEqual(wakeHeadless.status, 200, "无在线物理屏 wake 应自动挂起虚拟横屏并返回 200")
+    if let wh = try? JSONSerialization.jsonObject(with: wakeHeadless.data) as? [String: Any] {
+        expectEqual(wh["headlessVirtualActive"] as? Bool, true, "无物理屏唤醒应激活 headlessVirtualActive=true")
+        expectEqual(wh["onlineDisplayCount"] as? Int, 0, "无物理屏唤醒 onlineDisplayCount 应为 0")
+        expectEqual(wh["sunshineRunning"] as? Bool, true, "无物理屏唤醒后 Sunshine 应正常运行")
+    } else {
+        expect(false, "无物理屏 wake 响应解析失败")
+    }
+
+    let privHeadless = httpRequestSync(url: endpoint("/api/privacy"), method: "POST", token: token, body: Data("{\"ddcDim\":true}".utf8))
+    expectEqual(privHeadless.status, 200, "虚拟横屏期间 /api/privacy 应安全跳过物理 DDC 并返回 200")
+    if let ph = try? JSONSerialization.jsonObject(with: privHeadless.data) as? [String: Any] {
+        expectEqual(ph["ddcDimmed"] as? Bool, false, "虚拟横屏无物理屏可调背光，ddcDimmed 必须保持 false")
+    } else {
+        expect(false, "虚拟横屏 /api/privacy 响应解析失败")
+    }
+
+    let resHeadless = httpRequestSync(url: endpoint("/api/resolution"), method: "POST", token: token, body: Data("{\"preset\":\"custom\",\"width\":1920,\"height\":1080}".utf8))
+    expectEqual(resHeadless.status, 200, "虚拟横屏期间切换 1920x1080 应返回 200")
+    if let rh = try? JSONSerialization.jsonObject(with: resHeadless.data) as? [String: Any] {
+        expectEqual(rh["displayPreset"] as? String, "1920x1080", "虚拟横屏应切换为 1920x1080")
+        expectEqual(rh["headlessVirtualActive"] as? Bool, true, "切分辨率后仍保持 headlessVirtualActive=true")
+    } else {
+        expect(false, "虚拟横屏 /api/resolution 响应解析失败")
+    }
+
+    // 断开回归待命应自动销毁无头虚拟横屏
+    _ = httpRequestSync(url: endpoint("/api/session/disconnect"), method: "POST", token: token, body: Data("{\"stopRemote\":true}".utf8))
+    let discHeadlessDeadline = Date().addingTimeInterval(2.0)
+    while (mgr.isRunning || ctrl.isHeadlessVirtualActive) && Date() < discHeadlessDeadline {
+        usleep(30_000)
+    }
+    expect(!mgr.isRunning, "无头态断开应停 Sunshine")
+    expect(!ctrl.isHeadlessVirtualActive, "无头态断开回归待命后必须自动销毁虚拟横屏")
+
+    // 6) 远控进行中物理屏突然掉线（显示器切信号源）：去抖二次确认后自动激活虚拟横屏并重启 Sunshine 不断流
+    ctrl.simulatedOnlinePhysicalDisplayCount = 1
+    let wakeOnline = httpRequestSync(url: endpoint("/api/session/wake"), method: "POST", token: token, body: Data("{\"preset\":\"landscape_1152\"}".utf8))
+    expectEqual(wakeOnline.status, 200, "有物理屏时正常唤醒应返回 200")
+    expect(!ctrl.isHeadlessVirtualActive, "有物理屏时不应启用无头虚拟横屏")
+    let pidBeforeDrop = mgr.processIdentifier ?? 0
+    expect(pidBeforeDrop > 0, "掉线前应有活跃 Sunshine PID")
+
+    ctrl.simulatedOnlinePhysicalDisplayCount = 0
+    ctrl.handleDisplayConfigurationChanged(debounceNanoseconds: 60_000_000)
+    let dropDeadline = Date().addingTimeInterval(3.0)
+    while (!ctrl.isHeadlessVirtualActive || !mgr.isRunning || (mgr.processIdentifier ?? 0) == pidBeforeDrop) && Date() < dropDeadline {
+        usleep(40_000)
+    }
+    expect(ctrl.isHeadlessVirtualActive, "远控中物理屏归零经去抖确认后必须自动挂起 16:9 虚拟横屏")
+    expect(mgr.isRunning, "自动挂起虚拟横屏后 Sunshine 必须保持在线不断流")
+    expect((mgr.processIdentifier ?? 0) != pidBeforeDrop, "挂起虚拟横屏后必须重启 Sunshine 以绑定新虚拟屏")
+
+    let standbyLog = (try? String(contentsOf: logURL, encoding: .utf8)) ?? ""
+    expect(standbyLog.contains("REQ method=POST path=/api/session/wake status=423 err=screen_locked"), "日志应记录锁屏 423 拦截")
+    expect(standbyLog.contains("REQ method=POST path=/api/session/wake status=200 err=none"), "日志应记录成功唤醒摘要")
+    expect(!standbyLog.contains(token), "待命测试日志严禁泄露 Token 原文")
+
+    // 7) B2 回归：待命唤醒落盘 remote-restore-state.json -> 正常断开删除基线文件并重置内存基线 -> 二次唤醒重写新基线 + 还原失败保留文件负例
+    let baselineDir = tmpDir.appendingPathComponent("b2-baseline", isDirectory: true)
+    try? fm.createDirectory(at: baselineDir, withIntermediateDirectories: true)
+    let baselinePath = baselineDir.appendingPathComponent("remote-restore-state.json").path
+
+    let mgrB2 = SunshineManager(executablePath: mockBin.path, configDirectoryURL: tmpDir.appendingPathComponent("conf-b2", isDirectory: true))
+    let ctrlB2 = OfficeCompanionController(sunshineManager: mgrB2, hostName: "Standby-B2-Mac", hardwareActionsEnabled: false)
+    defer {
+        let s = DispatchSemaphore(value: 0)
+        Task {
+            _ = await ctrlB2.shutdownAndRestore(reason: .hostShutdown)
+            s.signal()
+        }
+        _ = s.wait(timeout: .now() + 2.0)
+    }
+
+    let b2Sem = DispatchSemaphore(value: 0)
+    Task {
+        // 7a) 待命初始化不落盘基线文件
+        _ = await ctrlB2.prepareSession(
+            enableSunshine: false,
+            restoreStatePath: baselinePath,
+            standbyModeEnabled: true,
+            preventSystemSleepInStandby: true,
+            lockAndSleepOnDisconnect: false
+        )
+        expect(!fm.fileExists(atPath: baselinePath), "纯待命初始化不应提前写出 remote-restore-state.json")
+        expect(!ctrlB2.hasCapturedDisplayBaseline, "纯待命初始化不应缓存显示基线")
+
+        // 7b) 第 1 次唤醒 -> 写入磁盘基线文件并缓存内存基线
+        let w1 = await ctrlB2.wakeSession(CompanionWakeRequest(preset: "landscape_1152"))
+        expectEqual(w1.status, 200, "B2 第 1 次唤醒应返回 200")
+        expect(fm.fileExists(atPath: baselinePath), "第 1 次唤醒必须落盘 remote-restore-state.json")
+        expect(ctrlB2.hasCapturedDisplayBaseline, "第 1 次唤醒后应缓存内存显示基线")
+
+        // 7c) 正常断开回归待命（分辨率 + DDC 均还原成功）-> 删除磁盘基线文件并重置内存基线
+        ctrlB2.simulatedRestoreOutcome = { _ in (resolutionOK: true, ddcOK: true) }
+        let r1 = await ctrlB2.returnToStandby(triggerLockAndSleepIfEnabled: false)
+        expect(r1.restoredResolution && r1.sunshineStopped, "B2 正常回归待命应还原成功并停 Sunshine")
+        expect(!fm.fileExists(atPath: baselinePath), "B2 回归待命完整还原后必须删除磁盘 remote-restore-state.json")
+        expect(!ctrlB2.hasCapturedDisplayBaseline, "B2 回归待命完整还原后必须重置 DisplayModeController 内存基线")
+
+        // 7d) 第 2 次唤醒 -> 重新采集并写出新基线文件
+        let w2 = await ctrlB2.wakeSession(CompanionWakeRequest(preset: "portrait_1680"))
+        expectEqual(w2.status, 200, "B2 第 2 次唤醒应返回 200")
+        expect(fm.fileExists(atPath: baselinePath), "B2 第 2 次唤醒必须重新写出新的 remote-restore-state.json")
+        expect(ctrlB2.hasCapturedDisplayBaseline, "B2 第 2 次唤醒后必须重新建立内存显示基线")
+
+        // 7e) 负例：DDC 还原失败 -> 严守 GREEN_LOCK-1 必须保留磁盘基线文件与内存基线
+        ctrlB2.simulatedRestoreOutcome = { _ in (resolutionOK: true, ddcOK: false) }
+        _ = await ctrlB2.returnToStandby(triggerLockAndSleepIfEnabled: false)
+        expect(fm.fileExists(atPath: baselinePath), "B2 负例：DDC 还原失败时严禁删除 remote-restore-state.json")
+        expect(ctrlB2.hasCapturedDisplayBaseline, "B2 负例：DDC 还原失败时严禁清空内存显示基线")
+
+        // 7f) 负例：分辨率还原失败 -> 同样必须保留磁盘基线文件
+        ctrlB2.simulatedRestoreOutcome = { _ in (resolutionOK: false, ddcOK: true) }
+        _ = await ctrlB2.returnToStandby(triggerLockAndSleepIfEnabled: false)
+        expect(fm.fileExists(atPath: baselinePath), "B2 负例：分辨率还原失败时严禁删除 remote-restore-state.json")
+
+        // 清理收尾：恢复成功后再执行一次回归待命，确认可正常清零
+        ctrlB2.simulatedRestoreOutcome = { _ in (resolutionOK: true, ddcOK: true) }
+        _ = await ctrlB2.returnToStandby(triggerLockAndSleepIfEnabled: false)
+        expect(!fm.fileExists(atPath: baselinePath), "B2 补救还原成功后应清理 remote-restore-state.json")
+        expect(!ctrlB2.hasCapturedDisplayBaseline, "B2 补救还原成功后应清空内存基线")
+
+        b2Sem.signal()
+    }
+    _ = b2Sem.wait(timeout: .now() + 5.0)
+}
+
+// MARK: - 14. 免 root AES-256-GCM 挑战-响应锁屏解锁 + 防重放 + 5 次失败 429 限流 + 退出自动锁屏熄屏门控测试
+
+private func encryptUnlockPasswordForTest(password: String, token: String, challengeId: String, nonceBase64: String) -> String? {
+    guard let nonceData = Data(base64Encoded: nonceBase64), nonceData.count == 32 else { return nil }
+    let tokenTrimmed = token.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+    var keyMaterial = Data("ScreenClipUnlockV1:".utf8)
+    keyMaterial.append(Data(tokenTrimmed.utf8))
+    keyMaterial.append(Data(":".utf8))
+    keyMaterial.append(nonceData)
+    let key = SymmetricKey(data: SHA256.hash(data: keyMaterial))
+    guard let sealed = try? AES.GCM.seal(Data(password.utf8), using: key, authenticating: Data(challengeId.utf8)),
+          let combined = sealed.combined else {
+        return nil
+    }
+    return combined.base64EncodedString()
+}
+
+private func testEncryptedUnlockAndDisconnectLockBehavior() {
+    let fm = FileManager.default
+    let tmpDir = fm.temporaryDirectory.appendingPathComponent("screenclip-unlock-gcm-\(UUID().uuidString)", isDirectory: true)
+    try? fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tmpDir) }
+
+    let mockBin = tmpDir.appendingPathComponent("mock-sunshine.sh")
+    let script = """
+    #!/bin/sh
+    echo "Info: Starting main loop"
+    trap 'exit 0' TERM INT
+    while true; do sleep 0.1; done
+    """
+    try? Data(script.utf8).write(to: mockBin)
+    try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockBin.path)
+
+    let mgr = SunshineManager(executablePath: mockBin.path, configDirectoryURL: tmpDir.appendingPathComponent("conf", isDirectory: true))
+    let ctrl = OfficeCompanionController(sunshineManager: mgr, hostName: "Unlock-Test-Mac", hardwareActionsEnabled: false)
+    let token = "GCM9988K"
+    let logURL = tmpDir.appendingPathComponent("companion-unlock.log")
+    let server = OfficeCompanionServer(port: 0, token: token, controller: ctrl, logFileURL: logURL)
+    defer { server.stop() }
+
+    guard let boundPort = try? server.start(), boundPort > 0 else {
+        expect(false, "AES-GCM 解锁测试伴随服务启动失败")
+        return
+    }
+    func endpoint(_ path: String) -> URL {
+        URL(string: "http://127.0.0.1:\(boundPort)\(path)")!
+    }
+
+    let prepSem = DispatchSemaphore(value: 0)
+    Task {
+        _ = await ctrl.prepareSession(
+            enableSunshine: false,
+            standbyModeEnabled: true,
+            preventSystemSleepInStandby: true,
+            lockAndSleepOnDisconnect: true
+        )
+        prepSem.signal()
+    }
+    _ = prepSem.wait(timeout: .now() + 2.0)
+
+    // 1) 未鉴权访问 /api/unlock/challenge 必须返回 401
+    let noAuthChal = httpRequestSync(url: endpoint("/api/unlock/challenge"), method: "GET", token: nil)
+    expectEqual(noAuthChal.status, 401, "未鉴权 GET /api/unlock/challenge 必须返回 401")
+
+    // 2) 合法挑战 + 正确密码解锁（locked -> unlocked）
+    let secretPassword = "Test#Pass_2026!"
+    ctrl.simulatedScreenLocked = true
+    ctrl.simulatedUnlockExecutor = { pw in pw == secretPassword }
+
+    let statusBefore = httpRequestSync(url: endpoint("/api/status"), method: "GET", token: token)
+    expectEqual(statusBefore.status, 200, "GET /api/status 应返回 200")
+    if let st = try? JSONDecoder().decode(CompanionStatusResponse.self, from: statusBefore.data) {
+        expectEqual(st.screenLocked, true, "锁屏态 status.screenLocked 应为 true")
+        expect(st.unlockSupported != nil, "status.unlockSupported 字段必须存在")
+    } else {
+        expect(false, "GET /api/status 解码失败")
+    }
+
+    let chal1 = httpRequestSync(url: endpoint("/api/unlock/challenge"), method: "GET", token: token)
+    expectEqual(chal1.status, 200, "GET /api/unlock/challenge 应返回 200")
+    guard let c1 = try? JSONDecoder().decode(CompanionUnlockChallengeResponse.self, from: chal1.data) else {
+        expect(false, "挑战响应解码失败")
+        return
+    }
+    expectEqual(c1.ok, true, "challenge.ok 应为 true")
+    expectEqual(c1.expiresInSeconds, 30, "challenge.expiresInSeconds 应为 30")
+    expectEqual(Data(base64Encoded: c1.nonceBase64)?.count, 32, "challenge nonce 必须为 32 字节随机值")
+
+    guard let cipher1 = encryptUnlockPasswordForTest(password: secretPassword, token: token, challengeId: c1.challengeId, nonceBase64: c1.nonceBase64) else {
+        expect(false, "AES-256-GCM 加密测试密码失败")
+        return
+    }
+    let unlockBody1 = try! JSONEncoder().encode(CompanionUnlockRequest(challengeId: c1.challengeId, ciphertextBase64: cipher1))
+    let unlock1 = httpRequestSync(url: endpoint("/api/session/unlock"), method: "POST", token: token, body: unlockBody1)
+    expectEqual(unlock1.status, 200, "正确 AES-GCM 密文解锁应返回 200")
+    if let d = try? JSONSerialization.jsonObject(with: unlock1.data) as? [String: Any] {
+        expectEqual(d["ok"] as? Bool, true, "unlock ok 应为 true")
+        expectEqual(d["unlocked"] as? Bool, true, "unlocked 应为 true")
+        expectEqual(d["alreadyUnlocked"] as? Bool, false, "从锁屏解开 alreadyUnlocked 应为 false")
+    } else {
+        expect(false, "解锁成功响应解析失败")
+    }
+
+    // 3) 同一 challengeId 重放必须被立即拒绝（单次消费防重放）
+    let replay = httpRequestSync(url: endpoint("/api/session/unlock"), method: "POST", token: token, body: unlockBody1)
+    expectEqual(replay.status, 400, "重放已消费的 challengeId 必须返回 400")
+    if let d = try? JSONSerialization.jsonObject(with: replay.data) as? [String: Any] {
+        expectEqual(d["error"] as? String, "invalid_or_expired_challenge", "重放错误码应为 invalid_or_expired_challenge")
+    }
+
+    // 4) 当前已解锁态请求解锁应直接返回 alreadyUnlocked=true（并清零失败计数）
+    let chal2 = httpRequestSync(url: endpoint("/api/unlock/challenge"), method: "GET", token: token)
+    let c2 = try! JSONDecoder().decode(CompanionUnlockChallengeResponse.self, from: chal2.data)
+    let cipher2 = encryptUnlockPasswordForTest(password: secretPassword, token: token, challengeId: c2.challengeId, nonceBase64: c2.nonceBase64)!
+    let unlockAlready = httpRequestSync(url: endpoint("/api/session/unlock"), method: "POST", token: token, body: try! JSONEncoder().encode(CompanionUnlockRequest(challengeId: c2.challengeId, ciphertextBase64: cipher2)))
+    expectEqual(unlockAlready.status, 200, "未锁屏态解锁应返回 200")
+    if let d = try? JSONSerialization.jsonObject(with: unlockAlready.data) as? [String: Any] {
+        expectEqual(d["unlocked"] as? Bool, true, "未锁屏态 unlocked 应为 true")
+        expectEqual(d["alreadyUnlocked"] as? Bool, true, "未锁屏态 alreadyUnlocked 应为 true")
+    }
+
+    // 4.5) B1 回归：服务端全大写 Token + 客户端使用小写/混合大小写 Token 加密解锁互通 + UnlockChallengeManager 大小写规范化直接验证
+    ctrl.simulatedScreenLocked = true
+    let mixedClientToken = " gCm9988k "
+    let chalMixed = httpRequestSync(url: endpoint("/api/unlock/challenge"), method: "GET", token: mixedClientToken)
+    expectEqual(chalMixed.status, 200, "B1 混合大小写 X-SC-Token 获取挑战应返回 200")
+    let cMixed = try! JSONDecoder().decode(CompanionUnlockChallengeResponse.self, from: chalMixed.data)
+    let cipherMixed = encryptUnlockPasswordForTest(password: secretPassword, token: mixedClientToken, challengeId: cMixed.challengeId, nonceBase64: cMixed.nonceBase64)!
+    let unlockMixed = httpRequestSync(url: endpoint("/api/session/unlock"), method: "POST", token: mixedClientToken, body: try! JSONEncoder().encode(CompanionUnlockRequest(challengeId: cMixed.challengeId, ciphertextBase64: cipherMixed)))
+    expectEqual(unlockMixed.status, 200, "B1 客户端混合大小写 Token 加密解锁应返回 200")
+    if let d = try? JSONSerialization.jsonObject(with: unlockMixed.data) as? [String: Any] {
+        expectEqual(d["unlocked"] as? Bool, true, "B1 客户端混合大小写 Token 解锁应成功")
+        expectEqual(d["alreadyUnlocked"] as? Bool, false, "B1 锁屏态解开 alreadyUnlocked 应为 false")
+    } else {
+        expect(false, "B1 混合大小写 Token 解锁响应解析失败")
+    }
+
+    // 直接验证 UnlockChallengeManager 内部 .uppercased() 规范化（服务端传小写带空格，客户端用大写加密）
+    let directMgr = UnlockChallengeManager()
+    let directCh = directMgr.issueChallenge()
+    let directCipher = encryptUnlockPasswordForTest(password: secretPassword, token: "GCM9988K", challengeId: directCh.challengeId, nonceBase64: directCh.nonceBase64)!
+    switch directMgr.consumeAndDecrypt(challengeId: directCh.challengeId, ciphertextBase64: directCipher, token: " gcm9988k ") {
+    case .decrypted(let pw):
+        expectEqual(pw, secretPassword, "B1 UnlockChallengeManager 必须将服务端 Token 规范化为大写后解密成功")
+    default:
+        expect(false, "B1 UnlockChallengeManager 小写 Token 规范化解密失败")
+    }
+
+    // 5) 错误密码返回 403，且连续 5 次失败立即触发 429 限流（60s）
+    ctrl.simulatedScreenLocked = true
+    for attempt in 1...4 {
+        let ch = try! JSONDecoder().decode(CompanionUnlockChallengeResponse.self, from: httpRequestSync(url: endpoint("/api/unlock/challenge"), method: "GET", token: token).data)
+        let badCipher = encryptUnlockPasswordForTest(password: "WrongPass\(attempt)", token: token, challengeId: ch.challengeId, nonceBase64: ch.nonceBase64)!
+        let resp = httpRequestSync(url: endpoint("/api/session/unlock"), method: "POST", token: token, body: try! JSONEncoder().encode(CompanionUnlockRequest(challengeId: ch.challengeId, ciphertextBase64: badCipher)))
+        expectEqual(resp.status, 403, "第 \(attempt) 次错误密码应返回 403")
+        if let d = try? JSONSerialization.jsonObject(with: resp.data) as? [String: Any] {
+            expectEqual(d["error"] as? String, "unlock_failed", "错误密码错误码应为 unlock_failed")
+        }
+    }
+    let ch5 = try! JSONDecoder().decode(CompanionUnlockChallengeResponse.self, from: httpRequestSync(url: endpoint("/api/unlock/challenge"), method: "GET", token: token).data)
+    let badCipher5 = encryptUnlockPasswordForTest(password: "WrongPass5", token: token, challengeId: ch5.challengeId, nonceBase64: ch5.nonceBase64)!
+    let resp5 = httpRequestSync(url: endpoint("/api/session/unlock"), method: "POST", token: token, body: try! JSONEncoder().encode(CompanionUnlockRequest(challengeId: ch5.challengeId, ciphertextBase64: badCipher5)))
+    expectEqual(resp5.status, 429, "第 5 次连续解锁失败必须立即触发 429 限流")
+
+    // 限流期即使提交正确密码也应保持 429 拦截
+    let ch6 = try! JSONDecoder().decode(CompanionUnlockChallengeResponse.self, from: httpRequestSync(url: endpoint("/api/unlock/challenge"), method: "GET", token: token).data)
+    let goodCipher6 = encryptUnlockPasswordForTest(password: secretPassword, token: token, challengeId: ch6.challengeId, nonceBase64: ch6.nonceBase64)!
+    let resp6 = httpRequestSync(url: endpoint("/api/session/unlock"), method: "POST", token: token, body: try! JSONEncoder().encode(CompanionUnlockRequest(challengeId: ch6.challengeId, ciphertextBase64: goodCipher6)))
+    expectEqual(resp6.status, 429, "60 秒限流期内必须拒绝所有解锁请求并返回 429")
+
+    // 6) 退出自动锁屏并熄屏（lockAndSleepOnDisconnect）门控测试：
+    //    - 仅手机主动正常断开 + 开关开启时触发
+    //    - 开关关闭或本机紧急停止/hostShutdown 绝不触发
+    let lockExecLock = NSLock()
+    var lockAndSleepCount = 0
+    ctrl.onLockAndSleepExecuted = {
+        lockExecLock.lock()
+        lockAndSleepCount += 1
+        lockExecLock.unlock()
+    }
+
+    // 6a) 正常手机断开 + lockAndSleepOnDisconnect=true -> 必须触发 1 次
+    ctrl.simulatedScreenLocked = false
+    _ = httpRequestSync(url: endpoint("/api/session/wake"), method: "POST", token: token, body: Data())
+    _ = httpRequestSync(url: endpoint("/api/session/disconnect"), method: "POST", token: token, body: Data("{\"stopRemote\":true}".utf8))
+    let lockDeadline = Date().addingTimeInterval(2.0)
+    while Date() < lockDeadline {
+        lockExecLock.lock()
+        let c = lockAndSleepCount
+        lockExecLock.unlock()
+        if c >= 1 { break }
+        usleep(30_000)
+    }
+    lockExecLock.lock()
+    let countAfterNormalDisconnect = lockAndSleepCount
+    lockExecLock.unlock()
+    expectEqual(countAfterNormalDisconnect, 1, "手机正常断开且 lockAndSleepOnDisconnect=true 时必须触发自动锁屏熄屏")
+
+    // 6b) lockAndSleepOnDisconnect=false 时正常断开 -> 绝不触发
+    ctrl.setStandbyOptions(standbyModeEnabled: true, preventSystemSleepInStandby: true, lockAndSleepOnDisconnect: false)
+    _ = httpRequestSync(url: endpoint("/api/session/wake"), method: "POST", token: token, body: Data())
+    _ = httpRequestSync(url: endpoint("/api/session/disconnect"), method: "POST", token: token, body: Data("{\"stopRemote\":true}".utf8))
+    usleep(300_000)
+    lockExecLock.lock()
+    let countAfterDisabled = lockAndSleepCount
+    lockExecLock.unlock()
+    expectEqual(countAfterDisabled, 1, "关闭 lockAndSleepOnDisconnect 后正常断开绝不应触发锁屏熄屏")
+
+    // 6c) 开启开关但通过本机 hostShutdown（模拟 3 次 Esc / 紧急停止）退出 -> 绝不触发锁屏熄屏
+    ctrl.setStandbyOptions(standbyModeEnabled: false, preventSystemSleepInStandby: false, lockAndSleepOnDisconnect: true)
+    let stopSem = DispatchSemaphore(value: 0)
+    Task {
+        _ = await ctrl.shutdownAndRestore(reason: .hostShutdown, keepPrivacyShell: false)
+        stopSem.signal()
+    }
+    _ = stopSem.wait(timeout: .now() + 2.0)
+    lockExecLock.lock()
+    let countAfterEmergency = lockAndSleepCount
+    lockExecLock.unlock()
+    expectEqual(countAfterEmergency, 1, "本机紧急停止/hostShutdown 绝不应触发自动锁屏熄屏")
+
+    // 7) 脱敏日志核查：绝不泄露密码明文、密文或配对码明文
+    let unlockLog = (try? String(contentsOf: logURL, encoding: .utf8)) ?? ""
+    expect(!unlockLog.contains(secretPassword), "日志严禁泄露解锁密码明文")
+    expect(!unlockLog.contains("WrongPass"), "日志严禁泄露错误密码明文")
+    expect(!unlockLog.contains(cipher1), "日志严禁泄露 AES-GCM 密文")
+    expect(!unlockLog.contains(token), "日志严禁泄露 Token 明文")
+    expect(unlockLog.contains("REQ method=GET path=/api/unlock/challenge status=200"), "日志应记录脱敏挑战签发记录")
+    expect(unlockLog.contains("REQ method=POST path=/api/session/unlock status=200 err=none unlocked=true"), "日志应记录脱敏解锁成功状态")
+    expect(unlockLog.contains("REQ method=POST path=/api/session/unlock status=429 err=unlock_rate_limited"), "日志应记录 429 限流状态")
+}
+
+// MARK: - 入口执行
+
+@main
+struct HelperCoreTestsMain {
+    static func main() {
+        testUnicodeChunker()
+        testW3CKeyMap()
+        testResolutionsAndAuthLimiter()
+        testKeyCodeMapperAll95ASCII()
+        testOrderedPCMQueueAndDecoder()
+        testRestoreBaselineAndIPC()
+        testSunshineManagerLifecycle()
+        testRealSunshineBinaryIsolatedLifecycle()
+        testSunshineOrphanProcessCleanup()
+        testCustomCursorlessSunshineSelectionAndConfig()
+        testArm64DDCSingleChannelAndVerification()
+        testOfficeCompanionServerEndToEnd()
+        testStandbyWakeDisconnectAndHeadlessVirtualLifecycle()
+        testEncryptedUnlockAndDisconnectLockBehavior()
+
+        print("HelperCoreTests completed: \(totalAssertions - failedAssertions)/\(totalAssertions) assertions passed (failed: \(failedAssertions))")
+        exit(failedAssertions == 0 ? 0 : 1)
+    }
+}
