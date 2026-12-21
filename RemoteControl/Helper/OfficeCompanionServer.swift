@@ -387,6 +387,8 @@ public final class OfficeCompanionController {
     private var pendingLockTask: Task<Void, Never>? = nil
     private var pendingGraceDisconnectTask: Task<Void, Never>? = nil
     private var pendingOrphanUnlockTask: Task<Void, Never>? = nil
+    private var pendingIdleTimeoutTask: Task<Void, Never>? = nil
+    private var lastCompanionActivityUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
     private var lockTransitionInFlight: Bool = false
 
     // 上层回调（供 IPCClient 向主进程回报）
@@ -417,6 +419,16 @@ public final class OfficeCompanionController {
     public var orphanUnlockWatchdogNanoseconds: UInt64 = 45_000_000_000
     /// 切换音频推流模式重启 Sunshine 等待就绪超时（默认 5.0s；单测可按需缩短以快速验证失败回滚路径）
     public var audioRestartTimeoutSeconds: TimeInterval = 5.0
+    /// 远控空闲二道兜底守卫轮询周期（默认 15s；单测可按需缩短）
+    public var idleWatchdogPollNanoseconds: UInt64 = 15_000_000_000
+    /// 远控空闲二道兜底守卫在手机设定时长基础上额外留出的宽限秒数（默认 120s，确保正常时由手机先优雅断流，手机失联/断电后由 Mac 兜底锁屏）
+    public var idleFallbackGraceSeconds: TimeInterval = 120.0
+    /// 分钟转秒比例（默认 60.0s/min；仅用于单测缩放加速验证）
+    public var idleTimeoutUnitSeconds: TimeInterval = 60.0
+    /// 系统 HID 空闲秒数提供器（默认硬件模式下读取 CGEventSource.secondsSinceLastEventType；单测可注入）
+    public var hidIdleSecondsProvider: (() -> TimeInterval)? = nil
+    /// 二道空闲超时守卫触发归位时的观测回调（用于写入脱敏运行日志与单测断言）
+    public var onIdleAutoDisconnectTriggered: ((_ effectiveIdleSeconds: TimeInterval, _ thresholdSeconds: TimeInterval) -> Void)? = nil
     /// 异步锁屏生效轮询上限（默认 1.5s）
     public var lockTransitionPollingTimeoutSeconds: TimeInterval = 1.5
     /// 仅用于无硬件单测注入模拟锁屏执行（用于验证 lockTransitionInFlight 守卫与异步生效窗口）
@@ -465,6 +477,12 @@ public final class OfficeCompanionController {
         self.sunshineManager.onRunningStateChanged = { [weak self] _ in
             self?.onStatusChanged?()
         }
+        // 实时边说边上屏：在 speechQueue 串行触发最小退格 + 逐标量 Unicode 注入，全程零剪贴板触碰（PROTECT-2）
+        self.speechRecognizer.onIncrementalInject = { [weak self] _, deleteCount, appendText in
+            guard let self, self.hardwareActionsEnabled else { return }
+            guard deleteCount > 0 || !appendText.isEmpty else { return }
+            self.inputInjector.injectIncrementalEdit(deleteCount: deleteCount, appendText: appendText)
+        }
     }
 
     deinit {
@@ -473,6 +491,15 @@ public final class OfficeCompanionController {
         pendingLockTask?.cancel()
         pendingGraceDisconnectTask?.cancel()
         pendingOrphanUnlockTask?.cancel()
+        pendingIdleTimeoutTask?.cancel()
+    }
+
+    /// 刷新最近一次有效伴随交互时间戳（仅由真实交互接口调用，GET /api/status 轮询绝不调用）
+    public func recordCompanionActivity() {
+        let now = ProcessInfo.processInfo.systemUptime
+        stateLock.withLock {
+            lastCompanionActivityUptime = now
+        }
     }
 
     /// 统一锁屏判定：若正处于 SACLockScreenImmediate 异步生效过渡期，一律视为已锁屏，防止重连跳过 Face ID
@@ -486,20 +513,23 @@ public final class OfficeCompanionController {
 
     @discardableResult
     private func cancelPendingLockAndBumpGeneration() -> UInt64 {
-        let (nextGen, oldLockTask, oldGraceTask, oldWatchdogTask) = stateLock.withLock {
-            () -> (UInt64, Task<Void, Never>?, Task<Void, Never>?, Task<Void, Never>?) in
+        let (nextGen, oldLockTask, oldGraceTask, oldWatchdogTask, oldIdleTask) = stateLock.withLock {
+            () -> (UInt64, Task<Void, Never>?, Task<Void, Never>?, Task<Void, Never>?, Task<Void, Never>?) in
             sessionGeneration &+= 1
             let lockT = pendingLockTask
             let graceT = pendingGraceDisconnectTask
             let watchdogT = pendingOrphanUnlockTask
+            let idleT = pendingIdleTimeoutTask
             pendingLockTask = nil
             pendingGraceDisconnectTask = nil
             pendingOrphanUnlockTask = nil
-            return (sessionGeneration, lockT, graceT, watchdogT)
+            pendingIdleTimeoutTask = nil
+            return (sessionGeneration, lockT, graceT, watchdogT, idleT)
         }
         oldLockTask?.cancel()
         oldGraceTask?.cancel()
         oldWatchdogTask?.cancel()
+        oldIdleTask?.cancel()
         return nextGen
     }
 
@@ -832,6 +862,17 @@ public final class OfficeCompanionController {
             _ = await applyPrivacy(ddcDim: true, blackout: nil)
         }
 
+        // 启动或关闭远控空闲超时二道兜底守卫（防手机断电/断网失联后 Mac 永不锁屏、紫点常驻）
+        let activeGen = currentSessionGeneration()
+        recordCompanionActivity()
+        let timeoutMins = max(0, min(120, req.idleTimeoutMinutes ?? 0))
+        if timeoutMins > 0 {
+            let thresholdSeconds = max(0.05, TimeInterval(timeoutMins) * max(0.01, idleTimeoutUnitSeconds) + max(0.0, idleFallbackGraceSeconds))
+            scheduleIdleFallbackWatchdog(generation: activeGen, timeoutSeconds: thresholdSeconds)
+        } else {
+            cancelIdleFallbackWatchdog()
+        }
+
         let currentPreset = appliedPresetName ?? stateLock.withLock { self.displayPreset }
         onStatusChanged?()
         return (true, 200, [
@@ -840,11 +881,113 @@ public final class OfficeCompanionController {
             "sunshineRunning": sunshineManager.isRunning,
             "sunshineReady": sunshineReady,
             "streamAudioEnabled": sunshineManager.streamAudioEnabled,
+            "idleTimeoutMinutes": timeoutMins,
             "standbyMode": isStandbyModeEnabled,
             "headlessVirtualActive": isHeadlessVirtualActive,
             "onlineDisplayCount": currentOnlinePhysicalDisplayCount(),
             "displayPreset": currentPreset
         ])
+    }
+
+    /// 取消当前挂起的远控空闲二道兜底守卫任务
+    private func cancelIdleFallbackWatchdog() {
+        let oldTask = stateLock.withLock { () -> Task<Void, Never>? in
+            let prev = pendingIdleTimeoutTask
+            pendingIdleTimeoutTask = nil
+            return prev
+        }
+        oldTask?.cancel()
+    }
+
+    /// 调度远控空闲超时二道兜底守卫：每 idleWatchdogPollNanoseconds 检查一次系统 HID 空闲时间与伴随交互空闲时间；
+    /// 语音录音中不视为空闲；超时后自动零紫点归位（停 Sunshine -> 还原显示/亮度 -> 1.2s 自动锁屏）。
+    private func scheduleIdleFallbackWatchdog(generation: UInt64, timeoutSeconds: TimeInterval) {
+        let pollNs = max(10_000_000, idleWatchdogPollNanoseconds)
+        let oldTask = stateLock.withLock { () -> Task<Void, Never>? in
+            let prev = pendingIdleTimeoutTask
+            pendingIdleTimeoutTask = Task { [weak self] in
+                await self?.runIdleFallbackWatchdog(
+                    generation: generation,
+                    timeoutSeconds: timeoutSeconds,
+                    pollNanoseconds: pollNs
+                )
+            }
+            return prev
+        }
+        oldTask?.cancel()
+    }
+
+    private func currentHIDIdleSeconds() -> TimeInterval? {
+        if let customProvider = hidIdleSecondsProvider {
+            let val = customProvider()
+            return (val.isFinite && val >= 0) ? val : nil
+        }
+        guard hardwareActionsEnabled else {
+            return nil
+        }
+        if let anyEvent = CGEventType(rawValue: ~0) {
+            let secs = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: anyEvent)
+            if secs.isFinite && secs >= 0 {
+                return secs
+            }
+        }
+        return nil
+    }
+
+    private func runIdleFallbackWatchdog(
+        generation: UInt64,
+        timeoutSeconds: TimeInterval,
+        pollNanoseconds: UInt64
+    ) async {
+        while !Task.isCancelled {
+            do {
+                try await Task.sleep(nanoseconds: pollNanoseconds)
+            } catch {
+                return
+            }
+
+            let stillCurrent = stateLock.withLock { () -> Bool in
+                !Task.isCancelled && self.sessionGeneration == generation
+            }
+            guard stillCurrent, sunshineManager.isRunning else {
+                return
+            }
+
+            // 正在语音录音中绝不视为空闲，刷新伴随活跃时间并跳过本拍
+            if speechRecognizer.isSessionActive {
+                recordCompanionActivity()
+                continue
+            }
+
+            let now = ProcessInfo.processInfo.systemUptime
+            let lastActivity = stateLock.withLock { self.lastCompanionActivityUptime }
+            let companionIdle = max(0.0, now - lastActivity)
+            let effectiveIdle: TimeInterval
+            if let hidIdle = currentHIDIdleSeconds() {
+                effectiveIdle = min(hidIdle, companionIdle)
+            } else {
+                effectiveIdle = companionIdle
+            }
+
+            if effectiveIdle >= timeoutSeconds {
+                let shouldTrigger = stateLock.withLock { () -> Bool in
+                    guard !Task.isCancelled, self.sessionGeneration == generation, self.sunshineManager.isRunning else {
+                        return false
+                    }
+                    // 触发归位前先摘除自身句柄，避免 returnToStandby 取消 pendingIdleTimeoutTask 误伤当前归位流程
+                    self.pendingIdleTimeoutTask = nil
+                    return true
+                }
+                guard shouldTrigger else { return }
+
+                onIdleAutoDisconnectTriggered?(effectiveIdle, timeoutSeconds)
+                _ = await returnToStandby(
+                    triggerLockAndSleepIfEnabled: true,
+                    expectedGeneration: generation
+                )
+                return
+            }
+        }
     }
 
     /// 方案 B：动态切换「同步 Mac 声音到手机」（默认关闭 = 静音办公模式 zero Core Audio Tap）。
@@ -1002,25 +1145,28 @@ public final class OfficeCompanionController {
             inputInjector.releaseAllPressedInputs()
         }
 
-        let (shouldLockAndSleep, lockGen, oldLockTask, oldGraceTask, oldWatchdogTask) = stateLock.withLock {
-            () -> (Bool, UInt64, Task<Void, Never>?, Task<Void, Never>?, Task<Void, Never>?) in
+        let (shouldLockAndSleep, lockGen, oldLockTask, oldGraceTask, oldWatchdogTask, oldIdleTask) = stateLock.withLock {
+            () -> (Bool, UInt64, Task<Void, Never>?, Task<Void, Never>?, Task<Void, Never>?, Task<Void, Never>?) in
             sessionGeneration &+= 1
             let lockT = pendingLockTask
             let graceT = pendingGraceDisconnectTask
             let watchdogT = pendingOrphanUnlockTask
+            let idleT = pendingIdleTimeoutTask
             pendingLockTask = nil
             pendingGraceDisconnectTask = nil
             pendingOrphanUnlockTask = nil
+            pendingIdleTimeoutTask = nil
             simulatedVirtualPortrait = false
             simulatedHeadlessVirtualActive = false
             ddcDimmed = false
             blackoutEnabled = false
             displayPreset = "original"
-            return (triggerLockAndSleepIfEnabled && lockAndSleepOnDisconnect, sessionGeneration, lockT, graceT, watchdogT)
+            return (triggerLockAndSleepIfEnabled && lockAndSleepOnDisconnect, sessionGeneration, lockT, graceT, watchdogT, idleT)
         }
         oldLockTask?.cancel()
         oldGraceTask?.cancel()
         oldWatchdogTask?.cancel()
+        oldIdleTask?.cancel()
 
         // 无条件彻底终止托管 Sunshine，立即熄灭录屏紫点
         sunshineManager.stop()
@@ -2378,8 +2524,8 @@ public final class OfficeCompanionController {
             return (true, 200, CompanionVoiceEndResponse(ok: true, text: ""))
         }
         let outcome = await speechRecognizer.endSessionAndWait(id: turnId)
-        if outcome.ok && !outcome.text.isEmpty {
-            // 严守 PROTECT-2：逐标量 CGEvent Unicode 直接注入焦点输入框，绝对零剪贴板触碰
+        // 实时增量上屏回调已于 partial 节流与收敛阶段精确补齐尾差（alreadyInjected == true），严禁此处二次整段重复注入！
+        if outcome.ok && !outcome.text.isEmpty && !outcome.alreadyInjected {
             inputInjector.injectUnicodeText(outcome.text)
         }
         let resp = CompanionVoiceEndResponse(
@@ -2426,6 +2572,7 @@ public final class OfficeCompanionController {
         removeScreenParametersObserver()
         displayLossTask?.cancel()
         displayLossTask = nil
+        cancelIdleFallbackWatchdog()
         if reason != .clientEnded {
             _ = cancelPendingLockAndBumpGeneration()
         }
@@ -2638,6 +2785,13 @@ public final class OfficeCompanionServer {
         appendSanitizedLog(
             "START port=\(boundPort) sunshineInstalled=\(controller.sunshineManager.isInstalled) accessibility=\(AXIsProcessTrusted()) postEvent=\(CGPreflightPostEventAccess()) speechAvailable=\(LocalSpeechRecognizer.isSupported)"
         )
+        let existingIdleCallback = controller.onIdleAutoDisconnectTriggered
+        controller.onIdleAutoDisconnectTriggered = { [weak self] effectiveIdle, threshold in
+            self?.appendSanitizedLog(
+                "IDLE_FALLBACK_DISCONNECT effectiveIdle=\(Int(effectiveIdle.rounded()))s threshold=\(Int(threshold.rounded()))s"
+            )
+            existingIdleCallback?(effectiveIdle, threshold)
+        }
         return boundPort
     }
 
@@ -2779,6 +2933,7 @@ public final class OfficeCompanionServer {
                 sendJSON(conn, status: 400, reason: "Bad Request", object: ["ok": false, "error": "invalid_json"])
                 return
             }
+            controller.recordCompanionActivity()
             let res = await controller.applyResolution(payload)
             let safePreset = payload.preset
                 .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2880,6 +3035,7 @@ public final class OfficeCompanionServer {
                 sendJSON(conn, status: 400, reason: "Bad Request", object: ["ok": false, "error": "invalid_json"])
                 return
             }
+            controller.recordCompanionActivity()
             let res = controller.switchSpace(direction: payload.direction)
             logRequest(req, status: res.status, err: res.ok ? nil : (res.error ?? "space_failed"))
             if res.ok {
@@ -2889,6 +3045,7 @@ public final class OfficeCompanionServer {
             }
 
         case ("POST", "/api/clipboard-history"):
+            controller.recordCompanionActivity()
             let ok = controller.openClipboardHistory()
             logRequest(req, status: ok ? 200 : 500, err: ok ? nil : "clipboard_invoke_failed")
             sendJSON(conn, status: ok ? 200 : 500, reason: ok ? "OK" : "Internal Server Error", object: ["ok": ok])
@@ -2899,6 +3056,7 @@ public final class OfficeCompanionServer {
                 sendJSON(conn, status: 400, reason: "Bad Request", object: ["ok": false, "error": "invalid_json"])
                 return
             }
+            controller.recordCompanionActivity()
             controller.scroll(dx: payload.dx ?? 0.0, dy: payload.dy)
             logRequest(req, status: 200, err: nil)
             sendJSON(conn, status: 200, reason: "OK", object: ["ok": true])
@@ -2909,6 +3067,7 @@ public final class OfficeCompanionServer {
                 sendJSON(conn, status: 400, reason: "Bad Request", object: ["ok": false, "error": "invalid_json"])
                 return
             }
+            controller.recordCompanionActivity()
             let res = controller.handleMouse(action: payload.action)
             logRequest(req, status: res.status, err: res.ok ? nil : (res.error ?? "mouse_failed"))
             if res.ok {
@@ -2923,6 +3082,7 @@ public final class OfficeCompanionServer {
                 sendJSON(conn, status: 400, reason: "Bad Request", object: ["ok": false, "error": "invalid_json"])
                 return
             }
+            controller.recordCompanionActivity()
             let res = controller.handleKey(payload)
             logRequest(req, status: res.status, err: res.ok ? nil : (res.error ?? "key_failed"))
             if res.ok {
@@ -2937,6 +3097,7 @@ public final class OfficeCompanionServer {
                 sendJSON(conn, status: 400, reason: "Bad Request", object: ["ok": false, "error": "invalid_json"])
                 return
             }
+            controller.recordCompanionActivity()
             let requestGen = controller.currentSessionGeneration()
             let state = await controller.applyPrivacy(
                 ddcDim: payload.ddcDim,
@@ -2976,6 +3137,7 @@ public final class OfficeCompanionServer {
                 sendJSON(conn, status: 400, reason: "Bad Request", object: ["ok": false, "error": "invalid_json"])
                 return
             }
+            controller.recordCompanionActivity()
             let requestGen = controller.currentSessionGeneration()
             let res = await controller.applyAudioSync(enabled: payload.streamAudio, expectedGeneration: requestGen)
             let restartedFlag = (res.body["sunshineRestarted"] as? Bool) ?? false
@@ -2995,6 +3157,7 @@ public final class OfficeCompanionServer {
                 if let sr = dict["sampleRate"] as? Int { sampleRate = sr }
                 if let l = dict["lang"] as? String, !l.isEmpty { lang = l }
             }
+            controller.recordCompanionActivity()
             let res = await controller.startVoiceSession(sampleRate: sampleRate, lang: lang)
             logRequest(req, status: res.status, err: res.ok ? nil : (res.body["error"] as? String ?? "voice_start_failed"))
             sendJSON(conn, status: res.status, reason: Self.httpReason(for: res.status), object: res.body)
@@ -3002,6 +3165,7 @@ public final class OfficeCompanionServer {
         case ("POST", "/api/voice/chunk"):
             let turnId = req.query["turnId"] ?? ""
             let seq = Int(req.query["seq"] ?? "-1") ?? -1
+            controller.recordCompanionActivity()
             let res = controller.appendVoiceChunk(turnId: turnId, seq: seq, pcmData: req.body)
             logRequest(req, status: res.status, err: res.ok ? nil : (res.body["error"] as? String ?? "voice_chunk_failed"))
             sendJSON(conn, status: res.status, reason: Self.httpReason(for: res.status), object: res.body)
@@ -3013,6 +3177,7 @@ public final class OfficeCompanionServer {
                let bodyTurn = dict["turnId"] as? String {
                 turnId = bodyTurn
             }
+            controller.recordCompanionActivity()
             let res = await controller.endVoiceSession(turnId: turnId)
             logRequest(req, status: res.status, err: res.ok ? nil : (res.response.error ?? "voice_end_failed"))
             sendEncodable(conn, status: res.status, reason: Self.httpReason(for: res.status), value: res.response)

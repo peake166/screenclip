@@ -2602,6 +2602,368 @@ func testAudioSyncControlPlanB() {
     _ = sem.wait(timeout: .now() + 8.0)
 }
 
+func testStreamingSpeechTextTrackerAndLongVoice() {
+    // 1) 核验 3 分钟（180s）长语音会话时长上限
+    expectEqual(PCM16AudioHelper.maxSessionDurationSeconds, 180.0, "长语音会话上限必须提升至 180.0 秒（3 分钟）")
+
+    // 虚拟屏幕模拟器：按 (deleteCount, appendText) 真实模拟 Backspace + 键入效果
+    func applyEditToScreen(_ screen: inout String, edit: (deleteCount: Int, appendText: String)) {
+        if edit.deleteCount > 0 {
+            let keep = max(0, screen.count - edit.deleteCount)
+            screen = String(screen.prefix(keep))
+        }
+        screen += edit.appendText
+    }
+
+    // 2) 正常逐字增长：deleteCount 恒为 0，只发新增字
+    var tracker = StreamingSpeechTextTracker()
+    var screen = ""
+    let f1 = tracker.applyPartial(text: "今天", firstSegmentTimestamp: 0.2)
+    let e1 = tracker.computeIncrementalEdit(targetFullText: f1)
+    applyEditToScreen(&screen, edit: e1)
+    expectEqual(e1.deleteCount, 0, "首段增长 deleteCount 应为 0")
+    expectEqual(e1.appendText, "今天", "首段应只发送增量「今天」")
+
+    let f2 = tracker.applyPartial(text: "今天天气", firstSegmentTimestamp: 0.2)
+    let e2 = tracker.computeIncrementalEdit(targetFullText: f2)
+    applyEditToScreen(&screen, edit: e2)
+    expectEqual(e2.deleteCount, 0, "继续增长 deleteCount 应为 0")
+    expectEqual(e2.appendText, "天气", "第二次增长应只发送增量「天气」")
+
+    let f3 = tracker.applyPartial(text: "今天天气真不错", firstSegmentTimestamp: 0.2)
+    let e3 = tracker.computeIncrementalEdit(targetFullText: f3)
+    applyEditToScreen(&screen, edit: e3)
+    expectEqual(e3.deleteCount, 0, "第三次增长 deleteCount 应为 0")
+    expectEqual(e3.appendText, "真不错", "第三次增长应只发送增量「真不错」")
+    expectEqual(screen, "今天天气真不错", "虚拟屏幕内容必须与完整识别文本完全一致")
+
+    // 3) 句尾同音字微调：「我去超」->「我去炒菜」应仅退格 1 字并补「炒菜」
+    var homophoneTracker = StreamingSpeechTextTracker()
+    var homophoneScreen = ""
+    let h1 = homophoneTracker.applyPartial(text: "我去超", firstSegmentTimestamp: 0.4)
+    let he1 = homophoneTracker.computeIncrementalEdit(targetFullText: h1)
+    applyEditToScreen(&homophoneScreen, edit: he1)
+    expectEqual(homophoneScreen, "我去超", "同音字微调前屏幕应为「我去超」")
+
+    let h2 = homophoneTracker.applyPartial(text: "我去炒菜", firstSegmentTimestamp: 0.4)
+    let he2 = homophoneTracker.computeIncrementalEdit(targetFullText: h2)
+    applyEditToScreen(&homophoneScreen, edit: he2)
+    expectEqual(he2.deleteCount, 1, "同音字「超」->「炒菜」应精确退格 1 字")
+    expectEqual(he2.appendText, "炒菜", "同音字微调应精确补入「炒菜」")
+    expectEqual(homophoneScreen, "我去炒菜", "微调后屏幕应精准变为「我去炒菜」且零重复")
+    expectEqual(homophoneTracker.committedPrefix, "", "正常句尾同音字微调绝不应误判为停顿重置")
+
+    // 4a) Apple 停顿重置（时间戳倒退/归零）：自动归档前半段，绝不丢前文、绝不回删
+    var resetTS = StreamingSpeechTextTracker()
+    var screenTS = ""
+    let r1 = resetTS.applyPartial(text: "第一段话先说到这里", firstSegmentTimestamp: 1.5)
+    applyEditToScreen(&screenTS, edit: resetTS.computeIncrementalEdit(targetFullText: r1))
+    let r2 = resetTS.applyPartial(text: "第二段继续说", firstSegmentTimestamp: 0.1)
+    let re2 = resetTS.computeIncrementalEdit(targetFullText: r2)
+    applyEditToScreen(&screenTS, edit: re2)
+    expectEqual(resetTS.committedPrefix, "第一段话先说到这里", "时间戳归零/倒退必须归档前半段进 committedPrefix")
+    expectEqual(re2.deleteCount, 0, "停顿重置归档后严禁回删已上屏前段")
+    expectEqual(re2.appendText, "第二段继续说", "停顿重置后应无缝增量追加新段")
+    expectEqual(screenTS, "第一段话先说到这里第二段继续说", "停顿重置后完整屏幕文本绝不丢前半段")
+
+    // 4b) Apple 停顿重置（时间戳正向跳跃 >1.5s 且失去前 3 字前缀）
+    var jumpTS = StreamingSpeechTextTracker()
+    var screenJump = ""
+    let j1 = jumpTS.applyPartial(text: "我想去吃火锅", firstSegmentTimestamp: 0.5)
+    applyEditToScreen(&screenJump, edit: jumpTS.computeIncrementalEdit(targetFullText: j1))
+    let j2 = jumpTS.applyPartial(text: "明天再开会", firstSegmentTimestamp: 3.2)
+    let je2 = jumpTS.computeIncrementalEdit(targetFullText: j2)
+    applyEditToScreen(&screenJump, edit: je2)
+    expectEqual(jumpTS.committedPrefix, "我想去吃火锅", "时间戳跳跃 >1.5s 且失去前缀时必须自动归档前段")
+    expectEqual(je2.deleteCount, 0, "时间戳跳跃重置时绝不回删前段")
+    expectEqual(screenJump, "我想去吃火锅明天再开会", "跳跃重置后两段文本应完整保留")
+
+    // 4c) 无时间戳启发式停顿重置（旧段 >=4 字、新段骤短且不共享前 3 字）
+    var noTSTracker = StreamingSpeechTextTracker()
+    var screenNoTS = ""
+    let n1 = noTSTracker.applyPartial(text: "这是一段比较长的中文内容", firstSegmentTimestamp: nil)
+    applyEditToScreen(&screenNoTS, edit: noTSTracker.computeIncrementalEdit(targetFullText: n1))
+    let n2 = noTSTracker.applyPartial(text: "后面", firstSegmentTimestamp: nil)
+    let ne2 = noTSTracker.computeIncrementalEdit(targetFullText: n2)
+    applyEditToScreen(&screenNoTS, edit: ne2)
+    expectEqual(noTSTracker.committedPrefix, "这是一段比较长的中文内容", "无时间戳文本骤短无前缀时必须归档前段防丢前文")
+    expectEqual(ne2.deleteCount, 0, "无时间戳重置归档后绝不回删前段")
+    expectEqual(screenNoTS, "这是一段比较长的中文内容后面", "无时间戳重置后应保留完整前后文")
+
+    // 5) 极端异常抖动超过 16 字防误删底线
+    var guardTracker = StreamingSpeechTextTracker()
+    var screenGuard = ""
+    let longOld = "一二三四五六七八九十甲乙丙丁戊己庚辛壬癸" // 20 字
+    let g1 = guardTracker.applyPartial(text: longOld, firstSegmentTimestamp: 1.0)
+    applyEditToScreen(&screenGuard, edit: guardTracker.computeIncrementalEdit(targetFullText: g1))
+    // 故意构造需要回删 20 字（>16）的极端目标文本
+    let extremeEdit = guardTracker.computeIncrementalEdit(targetFullText: "完全不同的二十个字换掉前面全部的句子呀")
+    expectEqual(extremeEdit.deleteCount, 0, "极端异常需删超过 16 字时必须安全降级 deleteCount=0 防止狂删正文")
+    applyEditToScreen(&screenGuard, edit: extremeEdit)
+    expectEqual(screenGuard, guardTracker.injectedOnScreen, "降级后 injectedOnScreen 必须与实际屏幕状态严格保持同步")
+
+    // 6) 滚动接力 commitCurrentSegmentForRollover() 多段无缝拼接 + 结束收敛零重复打字
+    var rollTracker = StreamingSpeechTextTracker()
+    var rollScreen = ""
+    let s1 = rollTracker.applyPartial(text: "第一段语音内容，", firstSegmentTimestamp: 0.3)
+    applyEditToScreen(&rollScreen, edit: rollTracker.computeIncrementalEdit(targetFullText: s1))
+    rollTracker.commitCurrentSegmentForRollover()
+    expectEqual(rollTracker.committedPrefix, "第一段语音内容，", "滚动切段后前段必须锁定在 committedPrefix")
+    expectEqual(rollTracker.currentSegment, "", "滚动切段后 currentSegment 应清空")
+    expect(rollTracker.lastFirstSegmentTimestamp == nil, "滚动切段后时间戳应复位")
+
+    let s2 = rollTracker.applyPartial(text: "第二段无缝接力", firstSegmentTimestamp: 0.1)
+    let se2 = rollTracker.computeIncrementalEdit(targetFullText: s2)
+    applyEditToScreen(&rollScreen, edit: se2)
+    expectEqual(se2.deleteCount, 0, "滚动接力新段绝不回删已锁定前段")
+    expectEqual(se2.appendText, "第二段无缝接力", "滚动接力应只追加新段")
+
+    // 结束收敛：若引擎补了一个句号，只补 1 个句号；再次收敛零重复输出
+    let sFinal = rollTracker.applyPartial(text: "第二段无缝接力。", firstSegmentTimestamp: 0.1)
+    let finalEdit = rollTracker.computeIncrementalEdit(targetFullText: sFinal)
+    applyEditToScreen(&rollScreen, edit: finalEdit)
+    expectEqual(finalEdit.deleteCount, 0, "最终补句号不应退格")
+    expectEqual(finalEdit.appendText, "。", "最终收敛应只补差量句号")
+    expectEqual(rollScreen, "第一段语音内容，第二段无缝接力。", "多段滚动接力收敛后屏幕文本必须完整无重复")
+
+    let repeatEndEdit = rollTracker.computeIncrementalEdit(targetFullText: rollTracker.fullText)
+    expectEqual(repeatEndEdit.deleteCount, 0, "已完全上屏后重复结算 deleteCount 必须为 0")
+    expectEqual(repeatEndEdit.appendText, "", "已完全上屏后重复结算 appendText 必须为空，严禁重复打字")
+
+    // 7) N2（可靠同起点时间戳防误归档）：prevTS > 0 && newTS > 0 && |newTS - prevTS| <= 0.05 时，同音词改短绝不误归档成重复字
+    var sameStartTracker = StreamingSpeechTextTracker()
+    var sameStartScreen = ""
+    let ss1 = sameStartTracker.applyPartial(text: "一二三四五六", firstSegmentTimestamp: 0.50)
+    applyEditToScreen(&sameStartScreen, edit: sameStartTracker.computeIncrementalEdit(targetFullText: ss1))
+    let ss2 = sameStartTracker.applyPartial(text: "甲乙", firstSegmentTimestamp: 0.52)
+    let sse2 = sameStartTracker.computeIncrementalEdit(targetFullText: ss2)
+    applyEditToScreen(&sameStartScreen, edit: sse2)
+    expectEqual(sameStartTracker.committedPrefix, "", "可靠同起点时间戳下同音词改短绝不可误归档进 committedPrefix")
+    expectEqual(sameStartTracker.currentSegment, "甲乙", "同起点修订应更新当前段而非拼接重复旧字")
+    expectEqual(sameStartScreen, "甲乙", "同起点修订后屏幕应精准变为「甲乙」且无重复前缀")
+
+    // 8) B3（16 字降级保护后最终 outcome 严格对齐 injectedOnScreen，按 charCount 撤回绝不删穿输入框老文字）
+    var b3Tracker = StreamingSpeechTextTracker()
+    let existingOldPrefix = "已有老文字："
+    var editorBox = existingOldPrefix
+    let b3Init = b3Tracker.applyPartial(text: "一二三四五六七八九十甲乙丙丁戊己庚辛壬癸", firstSegmentTimestamp: 0.3)
+    applyEditToScreen(&editorBox, edit: b3Tracker.computeIncrementalEdit(targetFullText: b3Init))
+    // 构造 24 字完全不同文本触发 16 字防误删保护，故意造成 fullText 与 injectedOnScreen 长度差异
+    let b3Mutated = b3Tracker.applyPartial(text: "全新二十四个完全不同的中文字符用来验证撤回不删穿", firstSegmentTimestamp: 0.3)
+    let b3Edit = b3Tracker.computeIncrementalEdit(targetFullText: b3Mutated)
+    expectEqual(b3Edit.deleteCount, 0, "B3 场景下超 16 字抖动应触发安全降级不狂删")
+    applyEditToScreen(&editorBox, edit: b3Edit)
+    let b3Outcome = b3Tracker.resolveFinalOutcome(hasStreamingInjector: true)
+    expect(b3Outcome.ok && b3Outcome.alreadyInjected, "B3 启用流式注入且屏幕已写入时应返回 ok=true, alreadyInjected=true")
+    expectEqual(b3Outcome.text, b3Tracker.injectedOnScreen, "B3 最终 outcome.text 必须严格等于真实上屏文本 injectedOnScreen")
+    expectEqual(b3Outcome.charCount, b3Tracker.injectedOnScreen.count, "B3 最终 charCount 必须与真实上屏字数完全一致")
+    // 模拟 iOS 6 秒撤回胶囊按 outcome.charCount 退格，验证输入框前置老文字零受损
+    let afterUndo = String(editorBox.prefix(max(0, editorBox.count - b3Outcome.charCount)))
+    expectEqual(afterUndo, existingOldPrefix, "按 outcome.charCount 撤回后必须精确还原至老文字，绝不删穿 1 个老字符")
+
+    // 未实际注入上屏但 tracker 有文本时，resolveFinalOutcome 应回退 fullText 且 alreadyInjected=false
+    var uninjectedTracker = StreamingSpeechTextTracker()
+    _ = uninjectedTracker.applyPartial(text: "未上屏兜底文本", firstSegmentTimestamp: 0.2)
+    let uninjectedOutcome = uninjectedTracker.resolveFinalOutcome(hasStreamingInjector: true)
+    expect(uninjectedOutcome.ok && !uninjectedOutcome.alreadyInjected && uninjectedOutcome.text == "未上屏兜底文本", "屏幕未实写时应回退 fullText 且 alreadyInjected=false")
+
+    // 9) B1（结束冲刷跨 45s / 180s 边界绝不触发滚动切段或重入 endSession）
+    var b1Policy = SpeechLifecycleRolloverPolicy()
+    let d44 = b1Policy.noteAudioDuration(44.9, allowLifecycleTransition: true, hasAudioEnded: false)
+    expectEqual(d44, .none, "44.9s 尚未到达 45s 切段阈值")
+    let flushAcross45 = b1Policy.noteAudioDuration(0.3, allowLifecycleTransition: false, hasAudioEnded: true)
+    expectEqual(flushAcross45, .none, "B1：结束冲刷尾包跨过 45.0s 边界绝不可触发 rollover 扔掉尾包")
+
+    var b1Policy180 = SpeechLifecycleRolloverPolicy()
+    _ = b1Policy180.noteAudioDuration(44.0, allowLifecycleTransition: true, hasAudioEnded: false)
+    b1Policy180.markRolloverStarted()
+    _ = b1Policy180.noteAudioDuration(44.0, allowLifecycleTransition: true, hasAudioEnded: false)
+    b1Policy180.markRolloverStarted()
+    _ = b1Policy180.noteAudioDuration(44.0, allowLifecycleTransition: true, hasAudioEnded: false)
+    b1Policy180.markRolloverStarted()
+    _ = b1Policy180.noteAudioDuration(47.9, allowLifecycleTransition: false, hasAudioEnded: false)
+    let flushAcross180 = b1Policy180.noteAudioDuration(0.3, allowLifecycleTransition: false, hasAudioEnded: true)
+    expectEqual(flushAcross180, .none, "B1：结束冲刷尾包跨过 180.0s 边界绝不可重入 endSession")
+
+    // 正常录音态跨 45s 正常返回 .rollover，跨 180s 正常返回 .endSession
+    var normalPolicy = SpeechLifecycleRolloverPolicy()
+    expectEqual(normalPolicy.noteAudioDuration(45.1, allowLifecycleTransition: true, hasAudioEnded: false), .rollover, "正常录音满 45s 应触发 rollover")
+    normalPolicy.markRolloverStarted()
+    expectEqual(normalPolicy.noteAudioDuration(135.0, allowLifecycleTransition: true, hasAudioEnded: false), .endSession, "正常录音累计满 180s 应触发 endSession")
+
+    // 10) B2（正常停顿 >8 次不提前截断 + 连续快错 3 次止损熔断 + 150ms 错误退避 + 正常出字清零快错）
+    var b2NormalPolicy = SpeechLifecycleRolloverPolicy()
+    for step in 1...12 {
+        _ = b2NormalPolicy.noteAudioDuration(3.0, allowLifecycleTransition: true, hasAudioEnded: false)
+        b2NormalPolicy.noteTextProducedInCurrentSegment()
+        let dir = b2NormalPolicy.decideOnTaskEvent(isFinal: true, hasError: false, hasAudioEnded: false)
+        expectEqual(dir, .rolloverImmediate, "B2：3 分钟长语音第 \(step) 次正常停顿（>8 次，<=24 次）必须无缝接力，绝不提前截断")
+        b2NormalPolicy.markRolloverStarted()
+    }
+    expectEqual(b2NormalPolicy.rolloverCount, 12, "应顺利完成 12 次正常停顿滚动接力")
+
+    var b2FastErrPolicy = SpeechLifecycleRolloverPolicy()
+    _ = b2FastErrPolicy.noteAudioDuration(0.2, allowLifecycleTransition: true, hasAudioEnded: false)
+    expectEqual(b2FastErrPolicy.decideOnTaskEvent(isFinal: false, hasError: true, hasAudioEnded: false), .rolloverAfterBackoff(0.15), "B2：第 1 次快速错误应 150ms 退避接力")
+    b2FastErrPolicy.markRolloverStarted()
+
+    _ = b2FastErrPolicy.noteAudioDuration(0.2, allowLifecycleTransition: true, hasAudioEnded: false)
+    expectEqual(b2FastErrPolicy.decideOnTaskEvent(isFinal: false, hasError: true, hasAudioEnded: false), .rolloverAfterBackoff(0.15), "B2：第 2 次快速错误应 150ms 退避接力")
+    b2FastErrPolicy.markRolloverStarted()
+
+    _ = b2FastErrPolicy.noteAudioDuration(0.2, allowLifecycleTransition: true, hasAudioEnded: false)
+    expectEqual(b2FastErrPolicy.decideOnTaskEvent(isFinal: false, hasError: true, hasAudioEnded: false), .finalize, "B2：连续 3 次快速失败（<0.8s 且无出字）必须立即止损熔断返回 .finalize")
+
+    // 2 次快错后若新段产出文本或存活 >= 1.0s，必须清零连续快错计数
+    var b2RecoverPolicy = SpeechLifecycleRolloverPolicy()
+    _ = b2RecoverPolicy.noteAudioDuration(0.2, allowLifecycleTransition: true, hasAudioEnded: false)
+    _ = b2RecoverPolicy.decideOnTaskEvent(isFinal: false, hasError: true, hasAudioEnded: false)
+    b2RecoverPolicy.markRolloverStarted()
+    _ = b2RecoverPolicy.noteAudioDuration(0.2, allowLifecycleTransition: true, hasAudioEnded: false)
+    _ = b2RecoverPolicy.decideOnTaskEvent(isFinal: false, hasError: true, hasAudioEnded: false)
+    b2RecoverPolicy.markRolloverStarted()
+    expectEqual(b2RecoverPolicy.consecutiveFastErrorCount, 2, "前 2 次快错后计数应为 2")
+    b2RecoverPolicy.noteTextProducedInCurrentSegment()
+    expectEqual(b2RecoverPolicy.consecutiveFastErrorCount, 0, "新段正常出字后必须清零连续快错计数")
+    _ = b2RecoverPolicy.noteAudioDuration(0.3, allowLifecycleTransition: true, hasAudioEnded: false)
+    expectEqual(b2RecoverPolicy.decideOnTaskEvent(isFinal: false, hasError: true, hasAudioEnded: false), .rolloverAfterBackoff(0.15), "有出字段遇错应继续 150ms 退避接力而不误熔断")
+}
+
+func testIdleAutoDisconnectFallbackWatchdog() {
+    let fm = FileManager.default
+    let tmpDir = fm.temporaryDirectory.appendingPathComponent("screenclip-idle-watchdog-\(UUID().uuidString)", isDirectory: true)
+    try? fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tmpDir) }
+
+    // 核验语音活跃状态属性在空闲时安全返回 false（绝不阻塞）
+    expectEqual(LocalSpeechRecognizer().isSessionActive, false, "未开始录音时 isSessionActive 必须为 false")
+
+    let readyBin = tmpDir.appendingPathComponent("mock-sunshine-idle.sh")
+    let readyScript = """
+    #!/bin/sh
+    echo "Info: Starting main loop"
+    trap 'exit 0' TERM INT
+    while true; do sleep 0.1; done
+    """
+    try? Data(readyScript.utf8).write(to: readyBin)
+    try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: readyBin.path)
+
+    let mgr = SunshineManager(executablePath: readyBin.path, configDirectoryURL: tmpDir.appendingPathComponent("conf", isDirectory: true))
+    let ctrl = OfficeCompanionController(
+        sunshineManager: mgr,
+        hostName: "IdleGuard-Mac",
+        hardwareActionsEnabled: false
+    )
+    // 加速缩放参数：1 分钟映射 0.08s + grace 0.12s = 0.20s 阈值，每 30ms 巡检一次
+    ctrl.idleTimeoutUnitSeconds = 0.08
+    ctrl.idleFallbackGraceSeconds = 0.12
+    ctrl.idleWatchdogPollNanoseconds = 30_000_000
+    ctrl.postRestoreLockDelayNanoseconds = 50_000_000
+
+    let stateCounterLock = NSLock()
+    var simulatedHIDIdle: TimeInterval = 999.0
+    var idleTriggeredCount = 0
+    var lockExecutedCount = 0
+
+    ctrl.hidIdleSecondsProvider = {
+        stateCounterLock.withLock { simulatedHIDIdle }
+    }
+    ctrl.onIdleAutoDisconnectTriggered = { _, _ in
+        stateCounterLock.withLock { idleTriggeredCount += 1 }
+    }
+    ctrl.onLockAndSleepExecuted = {
+        stateCounterLock.withLock { lockExecutedCount += 1 }
+    }
+
+    let token = "IDLE9942"
+    let port: UInt16 = 19475
+    let logFile = tmpDir.appendingPathComponent("idle-companion.log")
+    let server = OfficeCompanionServer(port: port, token: token, controller: ctrl, logFileURL: logFile)
+    _ = try? server.start()
+    defer { server.stop() }
+    usleep(120_000)
+
+    let reqURL: (String) -> URL = { path in
+        URL(string: "http://127.0.0.1:\(port)\(path)")!
+    }
+
+    let sem = DispatchSemaphore(value: 0)
+    Task {
+        _ = await ctrl.prepareSession(
+            enableSunshine: false,
+            standbyModeEnabled: true,
+            preventSystemSleepInStandby: false,
+            lockAndSleepOnDisconnect: true
+        )
+
+        // 1) idleTimeoutMinutes == 0（或 nil）绝不触发自动退出
+        let wakeZero = await ctrl.wakeSession(CompanionWakeRequest(preset: "landscape_1152", idleTimeoutMinutes: 0))
+        expectEqual(wakeZero.status, 200, "idleTimeoutMinutes=0 唤醒应返回 200")
+        try? await Task.sleep(nanoseconds: 320_000_000)
+        expect(mgr.isRunning, "idleTimeoutMinutes=0 时等待超阈值后 Sunshine 仍应保持运行")
+        expectEqual(stateCounterLock.withLock { idleTriggeredCount }, 0, "idleTimeoutMinutes=0 绝不触发空闲守卫")
+
+        // 2) 开启 idleTimeoutMinutes=1（阈值 0.20s），持续有 HID 活动（hidIdle=0.01s）时不触发自动退出
+        stateCounterLock.withLock { simulatedHIDIdle = 0.01 }
+        let wakeHID = await ctrl.wakeSession(CompanionWakeRequest(preset: "landscape_1152", idleTimeoutMinutes: 1))
+        expectEqual(wakeHID.status, 200, "开启空闲守卫唤醒应返回 200")
+        try? await Task.sleep(nanoseconds: 340_000_000)
+        expect(mgr.isRunning, "持续有系统 HID 键鼠活动时绝不可误触发空闲自动退出")
+        expectEqual(stateCounterLock.withLock { idleTriggeredCount }, 0, "持续 HID 活动期间空闲守卫触发数必须为 0")
+
+        // 3) 模拟刚完成一次伴随交互后不再有 HID 活动（hidIdle=999s），持续通过 HTTP POST /api/key 交互保活，绝不触发自动退出
+        let primeKey = httpRequestSync(
+            url: reqURL("/api/key"),
+            method: "POST",
+            token: token,
+            body: Data("{\"action\":\"enter\"}".utf8)
+        )
+        expectEqual(primeKey.status, 200, "切换前初始 /api/key 应返回 200")
+        stateCounterLock.withLock { simulatedHIDIdle = 999.0 }
+        for _ in 0..<4 {
+            try? await Task.sleep(nanoseconds: 90_000_000)
+            let keyResp = httpRequestSync(
+                url: reqURL("/api/key"),
+                method: "POST",
+                token: token,
+                body: Data("{\"action\":\"enter\"}".utf8)
+            )
+            expectEqual(keyResp.status, 200, "持续 /api/key 伴随交互应返回 200")
+        }
+        expect(mgr.isRunning, "持续有伴随交互（/api/key）时绝不可误触发空闲自动退出")
+        expectEqual(stateCounterLock.withLock { idleTriggeredCount }, 0, "伴随交互保活期间空闲守卫触发数必须为 0")
+
+        // 4) 停止交互且无 HID 活动，仅持续轮询 GET /api/status：必须按时触发二道兜底归位并自动锁屏！
+        for _ in 0..<5 {
+            try? await Task.sleep(nanoseconds: 70_000_000)
+            let st = httpRequestSync(url: reqURL("/api/status"), method: "GET", token: token)
+            expectEqual(st.status, 200, "轮询 GET /api/status 应正常返回 200")
+        }
+        // 留出 120ms 给 50ms 延迟锁屏完成
+        try? await Task.sleep(nanoseconds: 160_000_000)
+        expect(!mgr.isRunning, "纯 GET /api/status 轮询绝不续命，超阈值后必须自动停 Sunshine 回归零紫点待命")
+        expectEqual(stateCounterLock.withLock { idleTriggeredCount }, 1, "无交互超时后空闲二道兜底守卫应恰好触发 1 次")
+        expectEqual(stateCounterLock.withLock { lockExecutedCount }, 1, "空闲超时归位后应按开关触发自动锁屏 1 次")
+        if let logStr = try? String(contentsOf: logFile, encoding: .utf8) {
+            expect(logStr.contains("IDLE_FALLBACK_DISCONNECT"), "脱敏运行日志应记录 IDLE_FALLBACK_DISCONNECT 便于现场排障")
+        }
+
+        // 5) 新 wakeSession（推进代次并关闭守卫）必须安全取消旧守卫任务，绝不反杀新会话
+        let wakeWithGuard = await ctrl.wakeSession(CompanionWakeRequest(preset: "landscape_1152", idleTimeoutMinutes: 1))
+        expectEqual(wakeWithGuard.status, 200, "二次开启空闲守卫唤醒应返回 200")
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        let wakeDisable = await ctrl.wakeSession(CompanionWakeRequest(preset: "landscape_1152", idleTimeoutMinutes: 0))
+        expectEqual(wakeDisable.status, 200, "新 wakeSession 推进代次并关闭空闲守卫应返回 200")
+        try? await Task.sleep(nanoseconds: 320_000_000)
+        expect(mgr.isRunning, "旧守卫任务被新 wakeSession 取消后绝不可反杀新会话")
+        expectEqual(stateCounterLock.withLock { idleTriggeredCount }, 1, "旧守卫取消后触发次数必须维持为 1")
+
+        _ = await ctrl.shutdownAndRestore(reason: .hostShutdown)
+        sem.signal()
+    }
+    _ = sem.wait(timeout: .now() + 8.0)
+}
+
 // MARK: - 入口执行
 
 @main
@@ -2625,6 +2987,8 @@ struct HelperCoreTestsMain {
         testUnlockSerializationBoundedDDCAndUserActivityStateMachine()
         testLANEightBugFixesEndToEnd()
         testAudioSyncControlPlanB()
+        testStreamingSpeechTextTrackerAndLongVoice()
+        testIdleAutoDisconnectFallbackWatchdog()
 
         print("HelperCoreTests completed: \(totalAssertions - failedAssertions)/\(totalAssertions) assertions passed (failed: \(failedAssertions))")
         exit(failedAssertions == 0 ? 0 : 1)

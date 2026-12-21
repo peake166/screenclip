@@ -312,3 +312,49 @@
 - `L4（双包构建、严签、全测 572/572、Mac 热更在位自检、iOS 真机装机与双仓推送）`：**`pass`**
 - `L5（真机端到端声音默认静音零干扰、开启后 Mac 自动静音+手机播声、语音输入静音防回声与蓝牙恢复）`：**`unverified`**
 - `L6（7 天长期运行与每周续签观察）`：**`unverified`**
+
+---
+
+## 纯 Mac 侧实时边说边上屏 + 防停顿丢前段 + 3 分钟滚动长语音交付（`2026-12-21 16:02`）
+
+### 1. 痛点根因与纯 Mac 侧升级（零手机端改动、无需重装）
+- 排查发现旧版语音存在两项真实限制：`PCM16AudioHelper.maxSessionDurationSeconds = 35.0` 超时静默截断，且苹果离线 `SFSpeechRecognizer` 句中停顿重置 `formattedString` 时旧代码 `self.latestText = text` 直接覆盖丢掉了前半段。本次仅改 Mac 仓 `<workspace>/screenclip` 4 个文件（HTTP `/api/voice/*` 契约 100% 不变，已装机 iPhone 16 零改动直连兼容）：
+  1. `RemoteControl/Helper/LocalSpeechRecognizer.swift`：
+     - 最长录制时长由 `35s` 升至 **`180s`（3 分钟）**；新增纯值类型 `StreamingSpeechTextTracker` 与 `SpeechLifecycleRolloverPolicy`，识别停顿重置并归档前段进 `committedPrefix`（附同起点可靠时间戳 `N2` 防同音改短误归档）、最小差异计算 `(deleteCount, appendText)` 并严守 16 字防误删保护与 `resolveFinalOutcome` 精确对齐屏幕字符数（`B3` 杜绝撤回删穿前置老文字）；
+     - 180ms 前沿节流 + 200ms 尾缘刷新（`N1` 停顿即刻刷出尾字）；每 45s 或苹果提前结束时无缝滚动接力（正常上限 24 次，`<0.8s` 无出字连续快错 3 次熔断 + `150ms` 退避 `B2`；结束冲刷尾包禁触发切段或重入 `B1`）。
+  2. `RemoteControl/Helper/InputInjector.swift` & `OfficeCompanionServer.swift`：
+     - 新增原子零剪贴板 `injectIncrementalEdit(deleteCount:appendText:)`（串行 `0x33` 退格 + 逐标量 Unicode 注入，严守 `PROTECT-2`）；接入 `onIncrementalInject` 实时写进焦点框，`endVoiceSession` 仅在 `!outcome.alreadyInjected` 兜底避免二次重复打字。
+  3. `RemoteControl/Helper/Tests/HelperCoreTests.swift`：新增 68 项覆盖实时增量、停顿归档、16 字保护对齐、`B1/B2/B3/N2` 断言，总计 **`640/640`**。
+
+### 2. 独立审核与热更实证
+- **独立审核（`independent-reviewer · 16968684-3fad-4755-8b6c-010cae15a1d7`）**：第 1 轮检出 `B1/B2/B3` 与 `N1/N2`，第 2 轮同版增量复核确认全部实质闭合，裁决 **`L1–L3 pass`（0 阻断、无新回归）**。
+- **同版 L4 实证**：Mac `HelperCoreTests 640/640`（`-warnings-as-errors` 0 警告）、`RemoteControlTests 286/286`、公版 `./build.sh` 纯净（`PUBLIC_NO_HELPER_OK`、`PUBLIC_NO_SPEECH_PLIST_OK`）、远控版严签与 `--companion-self-check` 全绿、隐私扫描 `MAC_PRIVACY_HITS=0`；现役 `/Applications/截图助手.app` 已平滑热更并通过严签与在位 `GET /api/status` 校验。
+
+### 3. 当前分层四态裁决
+- `L1–L3（实时语音状态机、B1–B3 与 N1/N2 闭合、零剪贴板与接口向后兼容）`：**`pass`**
+- `L4（640/640 单测、双包构建严签、现役 Mac 热更在位检查）`：**`pass`**
+- `L5（真机端到端实时边说边上屏、停顿不丢前段、200ms 尾缘出字与 3 分钟长语音实测）`：**`pass`**（用户 `2026-12-21 16:09` 真机实测确认“这个功能确实可以了”）
+- `L6（7 天长期运行观察）`：**`unverified`**
+
+---
+
+## 双端体验精简与无操作自动退出锁屏交付（`2026-12-21 18:40`）
+
+### 1. 本轮核心交付清单
+1. **iOS 仓 `<workspace>/screenclip-mobile`（共 7 文件，0 error / 0 warning）**：
+   - **纯图标 2 键语音伴生胶囊 `[ ⌫ ] [ ↵ ]`**：彻底删除旧版「撤回 / 重说 / 文本框」胶囊（`OLD_CAPSULE_CLEAN=1`）；仅说话期间出现，横屏停靠右手模式右下角（左 `⌫` 右 `↵`，自动避让右侧悬浮球且不挡中下方输入框），竖屏浮在底部语音球正上方；原悬浮语音球停录或点发送后 **0 秒立刻隐藏**，退格松手留 `1.5s` 自动收起；闭合独立审核 `B1/B2/N1/N2`（`@GestureState` + `willResignActive` + `OfficeVoiceBackspaceTimerBox` 防系统取消手势无限连删，`converged: Bool` 守卫收尾失败绝不误发半截回车）。
+   - **首页精简为静默全自动选路**：移除首页「自动 / 家里 Wi-Fi / 5G」三段切换条与路线区分微标（`HOMEVIEW_ROUTE_UI_CLEAN=1`），`OfficePreferences.init()` 强制归一化 `routeMode = .auto`，完整保留设置页 5G / 公网 IPv6 地址配置与底层 350ms 双地址竞速自动选路。
+   - **无操作自动退出远控并锁屏（主控）**：设置页新增档位选择器（关闭 / 5 / **10 分钟默认** / 15 / 30 分钟）；`OfficePassthroughRootView.hitTest` 1 秒节流全屏零侵入捕获任意触摸，语音录音与直输键盘实时续期；最后 30 秒顶部非阻塞玻璃轻提示（轻触屏幕任意处穿透即续期）；到点自动退回首页、恢复 `idleTimerDisabled = NO` 防手机整晚耗电，并发送 `graceSeconds = 0` 立即通知 Mac 归位锁屏。
+2. **Mac 仓 `<workspace>/screenclip`（二道空闲兜底守卫，4 文件）**：
+   - `CompanionWakeRequest` 透传 `idleTimeoutMinutes`；`LocalSpeechRecognizer` 用独立叶子锁 `sessionActiveLock` 暴露 `isSessionActive`（防 `speechQueue.sync` 死锁）；
+   - `OfficeCompanionServer` 启动 `T + 2 分钟` 二道兜底守卫，综合 `CGEventSource.secondsSinceLastEventType` 系统 HID 空闲、全量交互路由活跃（`GET /api/status` 轮询绝不续命）与语音录音状态；手机断电/失联超时后先摘除自身任务句柄再调用 `returnToStandby(triggerLockAndSleepIfEnabled: true, expectedGeneration:)` 自动停 Sunshine、还原显示亮度并锁屏；`HelperCoreTests` 增至 **`667/667`**。
+
+### 2. 独立审核与同版 L4 实证
+- **独立审核（`independent-reviewer · 16968684-3fad-4755-8b6c-010cae15a1d7`）**：iOS 2 键胶囊 `B1/B2` 返修 + 右下角停靠 + 首页精简（第 2 轮）、以及双端无操作自动退出与 Mac 二道兜底均获 **`L1–L3 pass`（0 阻断、无新增建议）**。
+- **同版 L4 实证**：Mac `HelperCoreTests 667/667`（`-warnings-as-errors` 0 警告）、`RemoteControlTests 286/286`、默认公版 `./build.sh` 纯净（`PUBLIC_NO_HELPER_OK`、`PUBLIC_NO_SPEECH_PLIST_OK`）、远控版严签与 `--companion-self-check` 全绿；iOS Release `xcodebuild` `0 error / 0 warning`；双仓 diff 隐私扫描 `ALL_PRIVACY_HITS=0`；`screenclip-sunshine` 与 `<workspace>/personal-agents` 零改动。
+
+### 3. 当前分层四态裁决
+- `L1–L3（双仓源码、状态机与手势取消安全、防误触/防自取消/防泄漏与护旧红线）`：**`pass`**
+- `L4（667/667 全测、双包构建严签、现役 Mac 热更、iPhone 16 装机与双仓推送）`：**`pass`**（以本轮实测命令输出为准）
+- `L5（真机端到端体验：2 键胶囊右下角手感、首页极简选路、10 分钟无操作 30 秒提示与自动退出锁屏、Mac 二道兜底）`：**`unverified`**
+- `L6（7 天长期运行与每周续签观察）`：**`unverified`**

@@ -391,6 +391,56 @@ public final class InputInjector {
         }
     }
 
+    /// 实时语音增量编辑注入（单次串行队列原子执行：先发 deleteCount 次干净退格 0x33，再逐标量注入 appendText Unicode），
+    /// 全程零剪贴板触碰（PROTECT-2），确保改同音字时不乱序、不被其他键鼠事件插队。
+    public func injectIncrementalEdit(deleteCount: Int, appendText: String) {
+        let clampedDelete = max(0, min(500, deleteCount))
+        guard clampedDelete > 0 || !appendText.isEmpty else { return }
+        queue.async { [weak self] in
+            guard let self else { return }
+            let src = self.eventSource()
+            if clampedDelete > 0 {
+                for _ in 0..<clampedDelete {
+                    if let down = CGEvent(keyboardEventSource: src, virtualKey: 0x33, keyDown: true),
+                       let up = CGEvent(keyboardEventSource: src, virtualKey: 0x33, keyDown: false) {
+                        down.flags = []
+                        up.flags = []
+                        down.post(tap: .cghidEventTap)
+                        up.post(tap: .cghidEventTap)
+                    }
+                    usleep(2_500)
+                }
+            }
+            for scalar in appendText.unicodeScalars {
+                if scalar == "\r" {
+                    continue
+                }
+                if scalar == "\n" {
+                    if let down = CGEvent(keyboardEventSource: src, virtualKey: 36, keyDown: true),
+                       let up = CGEvent(keyboardEventSource: src, virtualKey: 36, keyDown: false) {
+                        down.flags = []
+                        up.flags = []
+                        down.post(tap: .cghidEventTap)
+                        up.post(tap: .cghidEventTap)
+                    }
+                    usleep(2_000)
+                    continue
+                }
+                let units = Array(scalar.utf16)
+                guard !units.isEmpty else { continue }
+                if let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true),
+                   let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) {
+                    down.flags = []
+                    up.flags = []
+                    down.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
+                    down.post(tap: .cghidEventTap)
+                    up.post(tap: .cghidEventTap)
+                }
+                usleep(2_000)
+            }
+        }
+    }
+
     // MARK: - 键盘事件与快捷键注入
 
     /// 处理按下/抬起/单击键盘事件；高危系统电源/锁屏键直接拦截，命中 ⇧⌘V 优先委托主进程 IPC 内部直调。

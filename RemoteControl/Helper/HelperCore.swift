@@ -673,19 +673,22 @@ public struct CompanionWakeRequest: Codable, Equatable {
     public let height: Int?
     public let ddcDim: Bool?
     public let streamAudio: Bool?
+    public let idleTimeoutMinutes: Int?
 
     public init(
         preset: String? = nil,
         width: Int? = nil,
         height: Int? = nil,
         ddcDim: Bool? = nil,
-        streamAudio: Bool? = nil
+        streamAudio: Bool? = nil,
+        idleTimeoutMinutes: Int? = nil
     ) {
         self.preset = preset
         self.width = width
         self.height = height
         self.ddcDim = ddcDim
         self.streamAudio = streamAudio
+        self.idleTimeoutMinutes = idleTimeoutMinutes
     }
 }
 
