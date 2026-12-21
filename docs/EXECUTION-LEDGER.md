@@ -242,3 +242,39 @@
 - `L3–L4 现役生产 App 运行态自检`：**`pass`**（待本轮替换 `/Applications/截图助手.app` 后实测 `GET /api/status` 闭环）
 - `L5 本轮根治项真机冷熄屏实测`：**`unverified`**（用户当前无时间逐项复测，严格保留 `unverified`：冷熄屏首次 Face ID 解锁、解锁起流跨过 10s `DMGrace` 零中途熄屏、同进程连续多轮断开重连零死锁、待命态按 `Esc` 零弹窗、以及现役 App 日常 9 项能力抽验与外出 5G 均留待日常使用自然验证）
 - `L6 7 天长期运行与每周续签观察`：**`unverified`**
+
+---
+
+## 局域网四维并行盲审与 8 项瘦身 Bug 根治交付（`2026-12-21 11:06`）
+
+### 1. 四维并行审查与瘦身收敛
+- **并行三队独立只读审查**（均聚焦局域网 LAN，暂不涉外网 5G）：红队（`c894af85-6d6c-421a-b1f3-86005c68954e`）、蓝队（`a5196f68-84a9-4336-9e37-fe3f9446afcd`）、绿队（`c28486a2-abe6-40e1-9508-6b13a69926fe`）互不干扰实读三仓源码，经紫队总控逐行核实去重并剔除 2 处过度/高危改动（剔除 Sunshine 仓 `display.mm:114` 整场信号量加超时误改，保持 Sunshine 仓 `310d64c` 零改动；将切后台热保活瘦身为复用现有 `POST /api/session/disconnect` 的 `graceSeconds` 参数），最终收敛为 8 项真实局域网 Bug。
+- **双仓并行实施与 `N1/N2` 收口**：
+  1. **Mac 仓 `<workspace>/screenclip`**（执行会话 `c90fd244-5752-47e9-81fb-54e2b5233da1`，改动 5 文件）：
+     - **Bug #1**：`POST /api/session/disconnect` 立即抓取代次 `expectedGeneration` 防 120ms 窗口反杀新重连；固定锁序 `wakeTurn -> privacyTurn` 互斥归位与隐私压暗，空闲/过期隐私请求返回 `409 Conflict` 绝不误压已还原外接屏；
+     - **Bug #2**：0 物理屏且存在待还原物理基线时严守 `GREEN_LOCK-1` 绝不删 `remote-restore-state.json`；移除 `restoreOriginalBrightness` 超时后的无上限 `readBrightness()`；为 `dimToZeroVerified` / `setBrightnessVerified` 增加 `4.5s` 总预算；
+     - **Bug #3 Mac 侧**：切虚拟竖屏重启 Sunshine 补传 `tcpPortToProbe: sunshineReadyTCPPort`（`5.0s`）；
+     - **Bug #4**：`wakeSession` 严格校验 `sunshineRunning && sunshineReady`，未就绪停异常进程并返 `HTTP 503`；隔离 `sunshine.conf` 显式锁定 `encoder = videotoolbox`；
+     - **Bug #5**：冷熄屏第 2 轮重试前发 `⌘A (0x00)` + `Delete (0x33)` 安全清框（严禁 `Esc 0x35`）；`wakeSession` 失败 `defer` 释放双电源断言；解锁成功新增可取消 `45s` 孤儿解锁看门狗自动释放并按开关回锁；
+     - **Bug #6 Mac 侧**：`POST /api/session/disconnect` 支持 `graceSeconds`（钳制 `0...120s`），宽限期内重连自动取消，超时自动零紫点归位锁屏。
+  2. **iOS 仓 `<workspace>/screenclip-mobile`**（执行会话 `8dee95da-a01c-40f9-b72c-439e192340bd`，改动 5 文件）：
+     - **Bug #3 iOS 侧**：15 秒首帧看门狗撤防点从 `connectionStarted` 后移至真实首帧 `videoContentShown`；切屏重连 15 秒兜底到期执行真停流并弹中文双钮提示；
+     - **Bug #4 / #5 iOS 侧**：解码并校验 `sunshineReady` 拒绝硬撞未就绪 47989；`wakeSessionClient` 超时放宽至 `18s / 20s`；
+     - **Bug #6 iOS 侧**：主动断开传 `graceSeconds = 0`；切后台/异常闪断/报错点「返回首页」传 `graceSeconds = 75`（75 秒内首页一键秒回，超时 Mac 自动归位锁屏），单次退栈 `_didSendDisconnectQuit` 防重复发送；
+     - **Bug #7**：黑屏加载页新增半透明「取消」胶囊按钮；全部加载阶段与报错弹窗中文化，清零 `GeForce Experience` / `GPU drivers` / Wiki 英文按钮；补齐 `N1`（`>= 400` 优先展示 Mac 中文 `message`）与 `N2`（「立即重试」等待旧流 `stopStream` + `/cancel` 完成后触发 5s 有效自动重连）；
+     - **Bug #8**：单指左键改用专属高优串行队列 `_leftClickQueue` + `25ms` 脉宽，拖拽按放统一入队根治快速双击吞点与轻点接拖拽打断。
+
+### 2. 独立审核签收与现役双端更新实证
+- **独立审核签收（`independent-reviewer · 16968684-3fad-4755-8b6c-010cae15a1d7`）**：对两仓全部 10 个改动文件（含 `N1/N2`）与 `/Applications/截图助手.app` 热更完成最终只读复核，裁决 **`L1–L4 pass`（0 阻断缺陷）**，`L5 / L6 unverified`。
+- **同版 L4 实证**：
+  - Mac 全量 `./test.sh` 退出码 `0`（`DisplayControlTests 101`、`RemoteControlTests 286`、`HelperCoreTests 531/531`、全套既有剪贴板/OCR/翻译/贴图/便签测试全绿，0 残留 Sunshine 进程）；
+  - 默认公版 `./build.sh dist/截图助手.app` 通过（`PUBLIC_NO_HELPER_OK`、`PUBLIC_NO_SPEECH_PLIST_OK`）；远控版 `dist/截图助手-Remote.app` `codesign --verify --deep --strict` 与 `--companion-self-check` 全绿；
+  - 现役 `/Applications/截图助手.app` 已平滑热更（保留 12 月 5 日旧版备份 `dist/backup-截图助手-20261205.app`），严签通过，在位 `GET /api/status` 返回 `ok=True, standbyMode=True, sunshineInstalled=True, sunshineRunning=False, accessibilityGranted=True, unlockSupported=True, displayPreset=original`；
+  - iOS 真机通过 `./resign_usb.sh` 完成 Release 签名构建（`BUILD SUCCEEDED`）并覆盖安装至 `iPhone 16`（保留全部配置与排版）；两仓 diff 隐私扫描 `PRIVACY_HITS=0`、`OLD_ENGLISH_ALERTS=0`；`screenclip-sunshine` 与 `<workspace>/personal-agents` 零改动。
+
+### 3. 当前分层四态裁决
+- `L1–L3（双仓源码、锁序并发、跨端契约、护旧红线与隐私安全）`：**`pass`**
+- `L4（双包构建、严签、全量单测、现役 Mac 热更运行态自检与 iOS 真机装机）`：**`pass`**
+- `L5（真机端到端 8 项局域网场景实测）`：**`unverified`**（留待后续真实局域网使用中验证：极速重连、切微信 75 秒内秒回与超时自动锁屏、快速双击/拖拽、黑屏取消与首帧超时、冷熄屏首解）
+- `L6（7 天长期运行与每周续签观察）`：**`unverified`**
+- **Git 状态备忘**：两仓改动已全部落盘并部署到双端现役设备，暂未执行 `git commit` / `git push`（待用户确认是否一并提交推送）。

@@ -351,7 +351,7 @@ public final class OfficeCompanionController {
     private let displayController = DisplayModeController()
     private let portraitVirtualController = PortraitVirtualDisplayController()
     private let headlessVirtualController = HeadlessVirtualDisplayController()
-    private let powerHelper = LockAndPowerHelper()
+    private let powerHelper: LockAndPowerHelper
     private let inputInjector = InputInjector()
     private let speechRecognizer = LocalSpeechRecognizer()
     private let unlockManager = UnlockChallengeManager()
@@ -385,6 +385,8 @@ public final class OfficeCompanionController {
     private var displayLossTask: Task<Void, Never>?
     private var sessionGeneration: UInt64 = 0
     private var pendingLockTask: Task<Void, Never>? = nil
+    private var pendingGraceDisconnectTask: Task<Void, Never>? = nil
+    private var pendingOrphanUnlockTask: Task<Void, Never>? = nil
     private var lockTransitionInFlight: Bool = false
 
     // 上层回调（供 IPCClient 向主进程回报）
@@ -411,6 +413,8 @@ public final class OfficeCompanionController {
     public var simulatedRestoreOutcome: ((_ restoreStatePath: String?) -> (resolutionOK: Bool, ddcOK: Bool))? = nil
     /// 方案 A 还原后延迟锁屏时长（默认 1.2s，单测可按需缩短）
     public var postRestoreLockDelayNanoseconds: UInt64 = 1_200_000_000
+    /// 孤儿解锁看门狗超时时长（默认 45s，解锁后未拉起推流则自动释放电源断言并按开关锁屏；单测可按需缩短）
+    public var orphanUnlockWatchdogNanoseconds: UInt64 = 45_000_000_000
     /// 异步锁屏生效轮询上限（默认 1.5s）
     public var lockTransitionPollingTimeoutSeconds: TimeInterval = 1.5
     /// 仅用于无硬件单测注入模拟锁屏执行（用于验证 lockTransitionInFlight 守卫与异步生效窗口）
@@ -421,6 +425,16 @@ public final class OfficeCompanionController {
         stateLock.withLock { lockTransitionInFlight }
     }
 
+    /// 暴露当前是否持有显示防息屏或持久用户活动电源断言（供单测核验断言释放）
+    public var isHoldingDisplayPowerAssertions: Bool {
+        powerHelper.isHoldingPreventDisplaySleep || powerHelper.isHoldingUserActivity
+    }
+
+    /// 暴露当前会话代次（供 HTTP 入口抓取并传给延迟断开/隐私操作防跨会话反杀）
+    public func currentSessionGeneration() -> UInt64 {
+        stateLock.withLock { sessionGeneration }
+    }
+
     /// 暴露当前是否持有已捕获的内存显示基线（供单测验证 resetCapturedBaseline）
     public var hasCapturedDisplayBaseline: Bool {
         displayController.currentOriginalSpec != nil
@@ -429,11 +443,13 @@ public final class OfficeCompanionController {
     public init(
         sunshineManager: SunshineManager = SunshineManager(),
         hostName: String = HelperConstants.defaultHostName,
-        hardwareActionsEnabled: Bool = true
+        hardwareActionsEnabled: Bool = true,
+        powerHelper: LockAndPowerHelper = LockAndPowerHelper()
     ) {
         self.sunshineManager = sunshineManager
         self.hostName = hostName
         self.hardwareActionsEnabled = hardwareActionsEnabled
+        self.powerHelper = powerHelper
         if !hardwareActionsEnabled {
             self.sunshineReadyTCPPort = nil
         }
@@ -453,6 +469,8 @@ public final class OfficeCompanionController {
         removeScreenParametersObserver()
         displayLossTask?.cancel()
         pendingLockTask?.cancel()
+        pendingGraceDisconnectTask?.cancel()
+        pendingOrphanUnlockTask?.cancel()
     }
 
     /// 统一锁屏判定：若正处于 SACLockScreenImmediate 异步生效过渡期，一律视为已锁屏，防止重连跳过 Face ID
@@ -466,13 +484,20 @@ public final class OfficeCompanionController {
 
     @discardableResult
     private func cancelPendingLockAndBumpGeneration() -> UInt64 {
-        let (nextGen, oldTask) = stateLock.withLock { () -> (UInt64, Task<Void, Never>?) in
+        let (nextGen, oldLockTask, oldGraceTask, oldWatchdogTask) = stateLock.withLock {
+            () -> (UInt64, Task<Void, Never>?, Task<Void, Never>?, Task<Void, Never>?) in
             sessionGeneration &+= 1
-            let task = pendingLockTask
+            let lockT = pendingLockTask
+            let graceT = pendingGraceDisconnectTask
+            let watchdogT = pendingOrphanUnlockTask
             pendingLockTask = nil
-            return (sessionGeneration, task)
+            pendingGraceDisconnectTask = nil
+            pendingOrphanUnlockTask = nil
+            return (sessionGeneration, lockT, graceT, watchdogT)
         }
-        oldTask?.cancel()
+        oldLockTask?.cancel()
+        oldGraceTask?.cancel()
+        oldWatchdogTask?.cancel()
         return nextGen
     }
 
@@ -682,9 +707,17 @@ public final class OfficeCompanionController {
         installScreenParametersObserverIfNeeded()
 
         let alreadyRunning = sunshineManager.isRunning
-        if hardwareActionsEnabled {
+        let shouldManagePowerAssertions = hardwareActionsEnabled || powerHelper.usesCustomBackend
+        if shouldManagePowerAssertions {
             powerHelper.acquirePreventDisplaySleep(reason: "ScreenClipRemoteSessionActive")
             powerHelper.acquireOrRefreshUserActivity(reason: "ScreenClipRemoteSessionActive")
+        }
+        defer {
+            // 任何失败提前返回路径若 Sunshine 未在运行，必须立刻释放两项电源断言，绝不泄漏导致 Mac 永久不息屏
+            if shouldManagePowerAssertions && !sunshineManager.isRunning {
+                powerHelper.releasePreventDisplaySleep()
+                powerHelper.releaseUserActivity()
+            }
         }
 
         let targetDims = resolveTargetDimensions(for: req)
@@ -760,11 +793,28 @@ public final class OfficeCompanionController {
                 return (false, 503, [
                     "ok": false,
                     "error": "sunshine_not_ready",
+                    "sunshineRunning": false,
+                    "sunshineReady": false,
                     "message": "Sunshine 启动后意外退出，请检查录屏权限或日志"
                 ])
             }
         } else if let tcpPort = sunshineReadyTCPPort, !sunshineReady {
             sunshineReady = SunshineManager.probeLocalTCPPortReachable(port: tcpPort, timeoutSeconds: 0.15)
+        }
+
+        // 严格校验推流就绪：无论新启还是已运行，只要进程未运行或未就绪一律返回 HTTP 503，绝不放行手机撞 47989
+        if !sunshineManager.isRunning || !sunshineReady {
+            if !alreadyRunning && sunshineManager.isRunning {
+                sunshineManager.stop()
+            }
+            onStatusChanged?()
+            return (false, 503, [
+                "ok": false,
+                "error": "sunshine_not_ready",
+                "sunshineRunning": sunshineManager.isRunning,
+                "sunshineReady": false,
+                "message": "Sunshine 推流尚未就绪，请稍后重试或检查录屏权限"
+            ])
         }
 
         if req.ddcDim == true && !isHeadlessVirtualActive {
@@ -785,14 +835,64 @@ public final class OfficeCompanionController {
         ])
     }
 
-    /// 断开回归零紫点待命：与 wakeSession 共享串行门控（防断开收尾与快速重连撞车），
-    /// 彻底停 Sunshine（熄灭紫点）、销毁临时虚拟屏、还原物理分辨率与纯亮度 DDC、释放防息屏断言，保持 Helper 轻量待命在线；
-    /// 仅在物理分辨率与纯亮度 DDC 均成功还原（或无需物理还原）时清理磁盘基线文件并重置内存基线；任一还原失败时严守 GREEN_LOCK-1 保留基线文件；
-    /// 还原完成并释放 wakeTurn 后，按开关异步调度可取消的 1.2s 延迟锁屏任务（若 1.2s 内重连则直接取消；一旦触发则加 lockTransitionInFlight 守卫直至锁屏生效）。
+    /// 零紫点待命模式下安排可取消的延迟归位任务（支持 0...120s 宽限期，若期间收到新 wake/unlock 自动取消，绝不反杀重连）
     @discardableResult
-    public func returnToStandby(triggerLockAndSleepIfEnabled: Bool = false) async -> (restoredResolution: Bool, sunshineStopped: Bool) {
+    public func scheduleStandbyDisconnect(graceSeconds: Double?, expectedGeneration: UInt64) -> Double {
+        let clampedGrace = max(0.0, min(120.0, graceSeconds ?? 0.0))
+        let effectiveDelay = clampedGrace > 0 ? clampedGrace : 0.12
+        let delayNs = UInt64(effectiveDelay * 1_000_000_000)
+
+        let oldTask = stateLock.withLock { () -> Task<Void, Never>? in
+            let prev = pendingGraceDisconnectTask
+            pendingGraceDisconnectTask = Task { [weak self] in
+                if delayNs > 0 {
+                    do {
+                        try await Task.sleep(nanoseconds: delayNs)
+                    } catch {
+                        return
+                    }
+                }
+                guard let self, !Task.isCancelled else { return }
+                _ = await self.returnToStandby(
+                    triggerLockAndSleepIfEnabled: true,
+                    expectedGeneration: expectedGeneration
+                )
+            }
+            return prev
+        }
+        oldTask?.cancel()
+        return clampedGrace
+    }
+
+    /// 检测是否存在待还原的物理显示分辨率或纯亮度 DDC 修改基线
+    private func hasPendingPhysicalRestoreBaseline() -> Bool {
+        let path = stateLock.withLock { self.restoreStatePath }
+        if let path, !path.isEmpty, FileManager.default.fileExists(atPath: path) {
+            return true
+        }
+        if displayController.hasSwitchedMode || displayController.currentOriginalSpec != nil {
+            return true
+        }
+        if ddcController.isDimmedState || ddcController.hasModifiedBrightness || ddcController.savedBrightnessSnapshot != nil {
+            return true
+        }
+        return false
+    }
+
+    /// 断开回归零紫点待命：与 wakeSession 共享串行门控（防断开收尾与快速重连撞车），
+    /// 并遵循固定锁序 wakeTurn -> privacyTurn 互斥所有在途 /api/privacy；
+    /// 若传入 expectedGeneration 且已被新会话推进，则立即空操作返回（绝不反杀重连会话）；
+    /// 彻底停 Sunshine（熄灭紫点）、销毁临时虚拟屏、还原物理分辨率与纯亮度 DDC、释放防息屏断言，保持 Helper 轻量待命在线；
+    /// 仅在物理分辨率与纯亮度 DDC 均成功还原（或无需物理还原）时清理磁盘基线文件并重置内存基线；任一还原失败（含 0 物理屏未还原）严守 GREEN_LOCK-1 保留基线文件；
+    /// 还原完成并释放锁后，按开关异步调度可取消的 1.2s 延迟锁屏任务。
+    @discardableResult
+    public func returnToStandby(
+        triggerLockAndSleepIfEnabled: Bool = false,
+        expectedGeneration: UInt64? = nil
+    ) async -> (restoredResolution: Bool, sunshineStopped: Bool) {
         let (result, shouldScheduleLock, lockGen) = await performReturnToStandbySerialized(
-            triggerLockAndSleepIfEnabled: triggerLockAndSleepIfEnabled
+            triggerLockAndSleepIfEnabled: triggerLockAndSleepIfEnabled,
+            expectedGeneration: expectedGeneration
         )
         // 在释放 wakeTurn 之后再异步调度可取消的延迟锁屏，绝不阻塞 1.2s 内到达的新重连/状态查询
         if shouldScheduleLock {
@@ -802,10 +902,23 @@ public final class OfficeCompanionController {
     }
 
     private func performReturnToStandbySerialized(
-        triggerLockAndSleepIfEnabled: Bool
+        triggerLockAndSleepIfEnabled: Bool,
+        expectedGeneration: UInt64?
     ) async -> (result: (restoredResolution: Bool, sunshineStopped: Bool), shouldScheduleLock: Bool, lockGeneration: UInt64) {
         await acquireWakeTurn()
         defer { releaseWakeTurn() }
+
+        // 代次校验：若已有更新的 wake/unlock/disconnect 推进了 sessionGeneration，立即空操作返回，绝不反杀新会话
+        if let expectedGen = expectedGeneration {
+            let currentGen = stateLock.withLock { self.sessionGeneration }
+            if currentGen != expectedGen {
+                return ((true, !sunshineManager.isRunning), false, currentGen)
+            }
+        }
+
+        // 严格遵循固定锁序 wakeTurn -> privacyTurn，等待所有在途 /api/privacy 结束，再递增代次归位
+        await acquirePrivacyTurn()
+        defer { releasePrivacyTurn() }
 
         displayLossTask?.cancel()
         displayLossTask = nil
@@ -815,23 +928,47 @@ public final class OfficeCompanionController {
             inputInjector.releaseAllPressedInputs()
         }
 
-        let (shouldLockAndSleep, lockGen) = stateLock.withLock { () -> (Bool, UInt64) in
+        let (shouldLockAndSleep, lockGen, oldLockTask, oldGraceTask, oldWatchdogTask) = stateLock.withLock {
+            () -> (Bool, UInt64, Task<Void, Never>?, Task<Void, Never>?, Task<Void, Never>?) in
+            sessionGeneration &+= 1
+            let lockT = pendingLockTask
+            let graceT = pendingGraceDisconnectTask
+            let watchdogT = pendingOrphanUnlockTask
+            pendingLockTask = nil
+            pendingGraceDisconnectTask = nil
+            pendingOrphanUnlockTask = nil
             simulatedVirtualPortrait = false
             simulatedHeadlessVirtualActive = false
             ddcDimmed = false
             blackoutEnabled = false
             displayPreset = "original"
-            return (triggerLockAndSleepIfEnabled && lockAndSleepOnDisconnect, sessionGeneration)
+            return (triggerLockAndSleepIfEnabled && lockAndSleepOnDisconnect, sessionGeneration, lockT, graceT, watchdogT)
         }
+        oldLockTask?.cancel()
+        oldGraceTask?.cancel()
+        oldWatchdogTask?.cancel()
 
         // 无条件彻底终止托管 Sunshine，立即熄灭录屏紫点
         sunshineManager.stop()
 
+        let shouldManagePowerAssertions = hardwareActionsEnabled || powerHelper.usesCustomBackend
         if !hardwareActionsEnabled {
             let path = stateLock.withLock { self.restoreStatePath }
-            let outcome = simulatedRestoreOutcome?(path) ?? (resolutionOK: true, ddcOK: true)
+            let outcome: (resolutionOK: Bool, ddcOK: Bool)
+            if let simRestore = simulatedRestoreOutcome {
+                outcome = simRestore(path)
+            } else if currentOnlinePhysicalDisplayCount() == 0 && hasPendingPhysicalRestoreBaseline() {
+                // 0 物理屏且存在待还原物理基线：严守 GREEN_LOCK-1，绝不误判还原成功并删除 remote-restore-state.json
+                outcome = (resolutionOK: false, ddcOK: false)
+            } else {
+                outcome = (resolutionOK: true, ddcOK: true)
+            }
             if outcome.resolutionOK && outcome.ddcOK {
                 clearRestoreBaselineAfterFullRestore()
+            }
+            if shouldManagePowerAssertions {
+                powerHelper.releasePreventDisplaySleep()
+                powerHelper.releaseUserActivity()
             }
             onStatusChanged?()
             return ((outcome.resolutionOK, !sunshineManager.isRunning), shouldLockAndSleep, lockGen)
@@ -846,7 +983,8 @@ public final class OfficeCompanionController {
 
         var resolutionRestoredOK = true
         var ddcRestoredOK = true
-        if currentOnlinePhysicalDisplayCount() > 0 {
+        let onlinePhysicalCount = currentOnlinePhysicalDisplayCount()
+        if onlinePhysicalCount > 0 {
             let hadSwitchedResolution = displayController.hasSwitchedMode
             resolutionRestoredOK = displayController.restoreOriginalMode()
             if hadSwitchedResolution {
@@ -863,21 +1001,23 @@ public final class OfficeCompanionController {
             }
             ddcController.invalidateCachedService()
             let savedOrigBright = ddcController.savedBrightnessSnapshot
-            let ddcNeededRestore = ddcController.isDimmedState || (savedOrigBright != nil)
+            let ddcNeededRestore = ddcController.isDimmedState || ddcController.hasModifiedBrightness || (savedOrigBright != nil)
             let restoredBright = ddcController.restoreOriginalBrightness(maxDurationSeconds: 3.5)
             ddcRestoredOK = ddcNeededRestore ? restoredBright : true
-            let refreshedBright = restoredBright
-                ? (ddcController.readBrightness()?.current ?? savedOrigBright)
-                : ddcController.readBrightness()?.current
-            stateLock.withLock {
-                if let refreshedBright {
-                    currentBrightness = refreshedBright
+            // 严禁在超时或失败后追加无上限 ddcController.readBrightness() 造成二次阻塞
+            if restoredBright, let savedOrigBright {
+                stateLock.withLock {
+                    currentBrightness = savedOrigBright
                 }
             }
+        } else if hasPendingPhysicalRestoreBaseline() {
+            // 严守 GREEN_LOCK-1：存在待还原的物理分辨率/亮度记录但当前物理屏为 0，绝不可删除基线文件和内存快照
+            resolutionRestoredOK = false
+            ddcRestoredOK = false
         }
 
         // 当且仅当分辨率与纯亮度 DDC 均成功还原（或无需物理还原）时，删除磁盘基线文件并重置内存基线缓存；
-        // 任一还原失败（含熄屏 DDC 超时）时严守 GREEN_LOCK-1 保留 remote-restore-state.json 供异常兜底
+        // 任一还原失败（含 0 物理屏未还原或熄屏 DDC 超时）时严守 GREEN_LOCK-1 保留 remote-restore-state.json 供异常兜底
         if resolutionRestoredOK && ddcRestoredOK {
             clearRestoreBaselineAfterFullRestore()
         }
@@ -1041,8 +1181,8 @@ public final class OfficeCompanionController {
         await acquireWakeTurn()
         defer { releaseWakeTurn() }
 
-        // 先取消任何尚未触发的延迟锁屏，避免解锁后被旧断开任务反锁
-        _ = cancelPendingLockAndBumpGeneration()
+        // 先取消任何尚未触发的延迟锁屏/宽限断开/旧看门狗，并推进会话代次
+        let unlockGen = cancelPendingLockAndBumpGeneration()
 
         // 若正处于 SACLockScreenImmediate 异步生效过渡期，稍等其落定后再检查/解锁
         let settleDeadline = Date().addingTimeInterval(1.5)
@@ -1050,18 +1190,22 @@ public final class OfficeCompanionController {
             try? await Task.sleep(nanoseconds: 50_000_000)
         }
 
+        let shouldManagePowerAssertions = hardwareActionsEnabled || powerHelper.usesCustomBackend
         let currentlyLocked = isEffectivelyScreenLocked()
         if !currentlyLocked {
-            if hardwareActionsEnabled {
+            if shouldManagePowerAssertions {
                 powerHelper.acquirePreventDisplaySleep(reason: "ScreenClipRemoteSessionActive")
                 powerHelper.acquireOrRefreshUserActivity(reason: "ScreenClipRemoteSessionActive")
+            }
+            if !sunshineManager.isRunning {
+                scheduleOrphanUnlockWatchdog(generation: unlockGen)
             }
             _ = unlockManager.recordUnlockOutcome(succeeded: true)
             return (true, 200, ["ok": true, "unlocked": true, "alreadyUnlocked": true], nil)
         }
 
         // 硬件解锁前先持久持留 PreventUserIdleDisplaySleep + UserIsActive，防止 WindowServer DMGrace 10s 到期把屏幕强行熄灭
-        if hardwareActionsEnabled {
+        if shouldManagePowerAssertions {
             powerHelper.acquirePreventDisplaySleep(reason: "ScreenClipRemoteUnlockWake")
             powerHelper.acquireOrRefreshUserActivity(reason: "ScreenClipRemoteUnlockWake")
         }
@@ -1093,13 +1237,19 @@ public final class OfficeCompanionController {
                 try? await Task.sleep(nanoseconds: 800_000_000)
                 powerHelper.acquirePreventDisplaySleep(reason: "ScreenClipRemoteSessionActive")
                 powerHelper.acquireOrRefreshUserActivity(reason: "ScreenClipRemoteSessionActive")
+            } else if shouldManagePowerAssertions {
+                powerHelper.acquirePreventDisplaySleep(reason: "ScreenClipRemoteSessionActive")
+                powerHelper.acquireOrRefreshUserActivity(reason: "ScreenClipRemoteSessionActive")
+            }
+            if !sunshineManager.isRunning {
+                scheduleOrphanUnlockWatchdog(generation: unlockGen)
             }
             onStatusChanged?()
             return (true, 200, ["ok": true, "unlocked": true, "alreadyUnlocked": false], nil)
         }
 
         // 解锁未成功且非活跃远控态时，及时释放临时防息屏与 UserIsActive 断言避免电源断言残留
-        if hardwareActionsEnabled && !sunshineManager.isRunning {
+        if shouldManagePowerAssertions && !sunshineManager.isRunning {
             powerHelper.releasePreventDisplaySleep()
             powerHelper.releaseUserActivity()
         }
@@ -1130,6 +1280,90 @@ public final class OfficeCompanionController {
             ],
             nil
         )
+    }
+
+    /// 孤儿解锁看门狗：解锁成功后若 45 秒内未收到 POST /api/session/wake（代次未推进且 Sunshine 未启动），
+    /// 自动释放 PreventDisplaySleep 与 UserIsActive 电源断言，并按 lockAndSleepOnDisconnect 开关安全回锁，避免 Mac 裸奔不息屏。
+    private func scheduleOrphanUnlockWatchdog(generation: UInt64) {
+        let timeoutNs = orphanUnlockWatchdogNanoseconds
+        let oldTask = stateLock.withLock { () -> Task<Void, Never>? in
+            let prev = pendingOrphanUnlockTask
+            pendingOrphanUnlockTask = Task { [weak self] in
+                await self?.executeOrphanUnlockWatchdog(generation: generation, timeoutNanoseconds: timeoutNs)
+            }
+            return prev
+        }
+        oldTask?.cancel()
+    }
+
+    private func executeOrphanUnlockWatchdog(generation: UInt64, timeoutNanoseconds: UInt64) async {
+        if timeoutNanoseconds > 0 {
+            do {
+                try await Task.sleep(nanoseconds: timeoutNanoseconds)
+            } catch {
+                return
+            }
+        }
+
+        let (shouldCleanup, shouldLock) = stateLock.withLock { () -> (Bool, Bool) in
+            guard !Task.isCancelled, self.sessionGeneration == generation else {
+                return (false, false)
+            }
+            if self.sunshineManager.isRunning {
+                self.pendingOrphanUnlockTask = nil
+                return (false, false)
+            }
+            self.pendingOrphanUnlockTask = nil
+            return (true, self.lockAndSleepOnDisconnect)
+        }
+        guard shouldCleanup else { return }
+
+        if hardwareActionsEnabled || powerHelper.usesCustomBackend {
+            powerHelper.releasePreventDisplaySleep()
+            powerHelper.releaseUserActivity()
+        }
+        guard shouldLock else {
+            onStatusChanged?()
+            return
+        }
+
+        let canLock = stateLock.withLock { () -> Bool in
+            guard !Task.isCancelled, self.sessionGeneration == generation, !self.sunshineManager.isRunning else {
+                return false
+            }
+            self.lockTransitionInFlight = true
+            return true
+        }
+        guard canLock else { return }
+
+        defer {
+            stateLock.withLock {
+                self.lockTransitionInFlight = false
+            }
+            self.onStatusChanged?()
+        }
+
+        if let simLock = simulatedLockExecutor {
+            simLock()
+            let pollDeadline = Date().addingTimeInterval(max(0.05, lockTransitionPollingTimeoutSeconds))
+            while (simulatedScreenLocked != true) && Date() < pollDeadline {
+                try? await Task.sleep(nanoseconds: 50_000_000)
+            }
+            onLockAndSleepExecuted?()
+            return
+        }
+
+        if !hardwareActionsEnabled {
+            onLockAndSleepExecuted?()
+            return
+        }
+
+        _ = LockAndPowerHelper.lockScreenImmediate()
+        let pollDeadline = Date().addingTimeInterval(max(0.2, lockTransitionPollingTimeoutSeconds))
+        while !LockAndPowerHelper.isScreenLocked() && Date() < pollDeadline {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        onLockAndSleepExecuted?()
     }
 
     // MARK: - 显示器切信号源掉线自动兜底（去抖 450ms 二次确认 -> 挂起 16:9 虚拟横屏 + 重启 Sunshine）
@@ -1747,7 +1981,10 @@ public final class OfficeCompanionController {
             || (wasVirtualPortrait && !nowVirtualPortrait)
         var sunshineRestarted = false
         if virtualDisplayToggled && sunshineManager.isRunning {
-            sunshineRestarted = await sunshineManager.restartAndWaitUntilReady(timeoutSeconds: 3.5)
+            sunshineRestarted = await sunshineManager.restartAndWaitUntilReady(
+                timeoutSeconds: 5.0,
+                tcpPortToProbe: sunshineReadyTCPPort
+            )
         }
 
         stateLock.withLock {
@@ -1806,12 +2043,32 @@ public final class OfficeCompanionController {
     }
 
     @discardableResult
-    public func applyPrivacy(ddcDim: Bool?, blackout: Bool?, brightness: Int? = nil) async -> (ddcDimmed: Bool, blackoutEnabled: Bool, brightness: Int?) {
+    public func applyPrivacy(
+        ddcDim: Bool?,
+        blackout: Bool?,
+        brightness: Int? = nil,
+        expectedGeneration: UInt64? = nil
+    ) async -> (ddcDimmed: Bool, blackoutEnabled: Bool, brightness: Int?, rejected: Bool) {
         await acquirePrivacyTurn()
         defer { releasePrivacyTurn() }
 
         // 方案 A：彻底停用软件黑色隐私窗，若旧客户端传入 blackout 则安全忽略并固定保持 blackoutEnabled = false
         _ = blackout
+
+        // Bug #1 守卫：若会话代次已过期，或在待命空闲态（Sunshine 未运行）试图执行硬件压暗/调亮，
+        // 必须直接安全拒绝，绝不触碰 DDC 或把刚还原的外接屏反手压黑到 0%
+        let wantsDimOrBright = (ddcDim == true || brightness != nil)
+        if let expectedGen = expectedGeneration {
+            let currentGen = stateLock.withLock { self.sessionGeneration }
+            if currentGen != expectedGen {
+                let snapshot = stateLock.withLock { (self.ddcDimmed, self.blackoutEnabled, self.currentBrightness) }
+                return (snapshot.0, snapshot.1, snapshot.2, true)
+            }
+        }
+        if isStandbyModeEnabled && !sunshineManager.isRunning && wantsDimOrBright {
+            let snapshot = stateLock.withLock { (self.ddcDimmed, self.blackoutEnabled, self.currentBrightness) }
+            return (snapshot.0, snapshot.1, snapshot.2, true)
+        }
 
         // 无头虚拟横屏激活期间无物理屏可调背光：安全跳过 DDC 操作，不报错、不阻塞
         if isHeadlessVirtualActive {
@@ -1820,7 +2077,7 @@ public final class OfficeCompanionController {
                 self.blackoutEnabled = false
             }
             onStatusChanged?()
-            return (false, false, nil)
+            return (false, false, nil, false)
         }
 
         if !hardwareActionsEnabled {
@@ -1859,14 +2116,14 @@ public final class OfficeCompanionController {
             }
             let out = stateLock.withLock { (self.ddcDimmed, self.blackoutEnabled, self.currentBrightness) }
             onStatusChanged?()
-            return out
+            return (out.0, out.1, out.2, false)
         }
 
         if let targetBright = brightness {
             let clamped = max(0, min(100, targetBright))
             ensureDisplayBaselineCaptured()
             ddcController.invalidateCachedService()
-            let res = ddcController.setBrightnessVerified(clamped)
+            let res = ddcController.setBrightnessVerified(clamped, maxDurationSeconds: 4.5)
             stateLock.withLock {
                 self.ddcSupported = res.supported
                 if res.ok {
@@ -1882,7 +2139,7 @@ public final class OfficeCompanionController {
             ensureDisplayBaselineCaptured()
             if wantDim {
                 ddcController.invalidateCachedService()
-                let res = ddcController.dimToZeroVerified()
+                let res = ddcController.dimToZeroVerified(maxDurationSeconds: 4.5)
                 stateLock.withLock {
                     self.ddcSupported = res.supported
                     // 诚实上报真实回读结果：未验证压暗成功绝不虚报 ddcDimmed = true
@@ -1895,8 +2152,9 @@ public final class OfficeCompanionController {
             } else {
                 ddcController.invalidateCachedService()
                 let expectedOriginal = ddcController.savedBrightnessSnapshot
-                let restored = ddcController.restoreOriginalBrightness()
-                let liveAfterRestore = restored ? (ddcController.readBrightness()?.current ?? expectedOriginal) : ddcController.readBrightness()?.current
+                let restored = ddcController.restoreOriginalBrightness(maxDurationSeconds: 3.5)
+                // 超时或失败时绝不追加无上限 readBrightness() 阻塞；成功时回读校验已验证等于 expectedOriginal
+                let liveAfterRestore = restored ? expectedOriginal : nil
                 let actualStillDimmed = restored ? false : ddcController.isDimmedState
                 stateLock.withLock {
                     self.ddcDimmed = actualStillDimmed
@@ -1914,7 +2172,7 @@ public final class OfficeCompanionController {
 
         let out = stateLock.withLock { (self.ddcDimmed, self.blackoutEnabled, self.currentBrightness) }
         onStatusChanged?()
-        return out
+        return (out.0, out.1, out.2, false)
     }
 
     // MARK: - 3. 切桌面、剪贴板历史、滚轮、鼠标、键盘（PROTECT-2 零剪贴板触碰）
@@ -2126,20 +2384,31 @@ public final class OfficeCompanionController {
         }
 
         let hadSwitchedResolution = displayController.hasSwitchedMode
-        let restoredResolution = currentOnlinePhysicalDisplayCount() > 0 ? displayController.restoreOriginalMode() : true
+        let onlinePhysicalCount = currentOnlinePhysicalDisplayCount()
+        let hadPendingBaseline = hasPendingPhysicalRestoreBaseline()
+        var restoredResolution = true
+        if onlinePhysicalCount > 0 {
+            restoredResolution = displayController.restoreOriginalMode()
+        } else if hadPendingBaseline {
+            // 严守 GREEN_LOCK-1：0 物理屏且存在待还原物理基线时，绝不误判还原成功导致外层删除 remote-restore-state.json
+            restoredResolution = false
+        }
 
         if !keepPrivacyShell {
-            if hadSwitchedResolution && currentOnlinePhysicalDisplayCount() > 0 {
+            if hadSwitchedResolution && onlinePhysicalCount > 0 {
                 try? await Task.sleep(nanoseconds: 500_000_000)
             }
-            if currentOnlinePhysicalDisplayCount() > 0 {
+            if onlinePhysicalCount > 0 {
                 ddcController.invalidateCachedService()
                 let savedOrigBright = ddcController.savedBrightnessSnapshot
+                let ddcNeededRestore = ddcController.isDimmedState || ddcController.hasModifiedBrightness || (savedOrigBright != nil)
                 let restoredBright = ddcController.restoreOriginalBrightness(maxDurationSeconds: 3.5)
-                let refreshedBright = restoredBright ? (ddcController.readBrightness()?.current ?? savedOrigBright) : ddcController.readBrightness()?.current
-                stateLock.withLock {
-                    if let refreshedBright {
-                        currentBrightness = refreshedBright
+                if ddcNeededRestore && !restoredBright {
+                    restoredResolution = false
+                }
+                if restoredBright, let savedOrigBright {
+                    stateLock.withLock {
+                        currentBrightness = savedOrigBright
                     }
                 }
             }
@@ -2498,6 +2767,7 @@ public final class OfficeCompanionServer {
 
         case ("POST", "/api/session/disconnect"):
             var stopRemote = true
+            var requestedGraceSeconds: Double? = nil
             if !req.body.isEmpty {
                 guard let payload = try? JSONDecoder().decode(CompanionDisconnectRequest.self, from: req.body) else {
                     logRequest(req, status: 400, err: "invalid_json")
@@ -2505,28 +2775,27 @@ public final class OfficeCompanionServer {
                     return
                 }
                 stopRemote = payload.stopRemote ?? true
+                requestedGraceSeconds = payload.graceSeconds
             }
+            let disconnectGen = controller.currentSessionGeneration()
             let stayStandby = controller.isStandbyModeEnabled
-            logRequest(req, status: 200, err: nil, extra: "stopRemote=\(stopRemote) standby=\(stayStandby)")
+            let clampedGrace = max(0.0, min(120.0, requestedGraceSeconds ?? 0.0))
+            if stopRemote && stayStandby {
+                // 零紫点待命模式：立即记录当前代次并安排可取消的延迟归位任务（宽限期内重连自动取消，绝不反杀新会话）
+                _ = controller.scheduleStandbyDisconnect(graceSeconds: clampedGrace, expectedGeneration: disconnectGen)
+            }
+            logRequest(req, status: 200, err: nil, extra: "stopRemote=\(stopRemote) standby=\(stayStandby) graceSeconds=\(clampedGrace) gen=\(disconnectGen)")
             sendJSON(conn, status: 200, reason: "OK", object: [
                 "ok": true,
                 "stopping": stopRemote && !stayStandby,
-                "standby": stayStandby
+                "standby": stayStandby,
+                "graceSeconds": clampedGrace
             ])
-            if stopRemote {
-                if stayStandby {
-                    // 零紫点待命模式：仅彻底关闭 Sunshine（熄灭紫点）、销毁临时虚拟屏并还原物理显示，按开关自动锁屏熄屏，保持 Helper 轻量待命在线
-                    let ctrl = self.controller
-                    Task {
-                        try? await Task.sleep(nanoseconds: 120_000_000)
-                        _ = await ctrl.returnToStandby(triggerLockAndSleepIfEnabled: true)
-                    }
-                } else {
-                    // 非待命模式：等待 120ms 确保 HTTP 200 完整冲刷后，连同 Helper 一起停服并还原显示
-                    let disconnectHandler = controller.onClientRequestedDisconnect
-                    DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.12) {
-                        disconnectHandler?()
-                    }
+            if stopRemote && !stayStandby {
+                // 非待命模式：等待 120ms 确保 HTTP 200 完整冲刷后，连同 Helper 一起停服并还原显示
+                let disconnectHandler = controller.onClientRequestedDisconnect
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.12) {
+                    disconnectHandler?()
                 }
             }
 
@@ -2593,18 +2862,38 @@ public final class OfficeCompanionServer {
                 sendJSON(conn, status: 400, reason: "Bad Request", object: ["ok": false, "error": "invalid_json"])
                 return
             }
-            let state = await controller.applyPrivacy(ddcDim: payload.ddcDim, blackout: payload.blackout, brightness: payload.brightness)
+            let requestGen = controller.currentSessionGeneration()
+            let state = await controller.applyPrivacy(
+                ddcDim: payload.ddcDim,
+                blackout: payload.blackout,
+                brightness: payload.brightness,
+                expectedGeneration: requestGen
+            )
             let brightStr = state.brightness.map(String.init) ?? "nil"
-            logRequest(req, status: 200, err: nil, extra: "ddcDimmed=\(state.ddcDimmed) blackout=\(state.blackoutEnabled) brightness=\(brightStr)")
-            var respBody: [String: Any] = [
-                "ok": true,
-                "ddcDimmed": state.ddcDimmed,
-                "blackoutEnabled": state.blackoutEnabled
-            ]
-            if let b = state.brightness {
-                respBody["brightness"] = b
+            if state.rejected {
+                logRequest(req, status: 409, err: "stale_or_idle_session", extra: "ddcDimmed=\(state.ddcDimmed) blackout=\(state.blackoutEnabled) brightness=\(brightStr) gen=\(requestGen)")
+                var respBody: [String: Any] = [
+                    "ok": false,
+                    "error": "stale_or_idle_session",
+                    "ddcDimmed": state.ddcDimmed,
+                    "blackoutEnabled": state.blackoutEnabled
+                ]
+                if let b = state.brightness {
+                    respBody["brightness"] = b
+                }
+                sendJSON(conn, status: 409, reason: "Conflict", object: respBody)
+            } else {
+                logRequest(req, status: 200, err: nil, extra: "ddcDimmed=\(state.ddcDimmed) blackout=\(state.blackoutEnabled) brightness=\(brightStr)")
+                var respBody: [String: Any] = [
+                    "ok": true,
+                    "ddcDimmed": state.ddcDimmed,
+                    "blackoutEnabled": state.blackoutEnabled
+                ]
+                if let b = state.brightness {
+                    respBody["brightness"] = b
+                }
+                sendJSON(conn, status: 200, reason: "OK", object: respBody)
             }
-            sendJSON(conn, status: 200, reason: "OK", object: respBody)
 
         case ("POST", "/api/voice/start"):
             var sampleRate = 16000

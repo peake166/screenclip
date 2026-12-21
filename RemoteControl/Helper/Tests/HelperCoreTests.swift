@@ -2073,6 +2073,327 @@ private func testUnlockSerializationBoundedDDCAndUserActivityStateMachine() {
     _ = runSem.wait(timeout: .now() + 5.0)
 }
 
+func testLANEightBugFixesEndToEnd() {
+    let fm = FileManager.default
+    let tmpDir = fm.temporaryDirectory.appendingPathComponent("screenclip-lan8-\(UUID().uuidString)", isDirectory: true)
+    try? fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tmpDir) }
+
+    // ------------------------------------------------------------
+    // 场景 1（Bug #5A）：第 2 轮解锁前安全清框必须仅发送 ⌘A (0x00 + .maskCommand) + Delete (0x33)，严禁发送 0x35 (Esc)
+    // ------------------------------------------------------------
+    var recordedClearKeys: [(code: CGKeyCode, hasCmd: Bool, down: Bool)] = []
+    LockAndPowerHelper.clearLockScreenInputBox(stepDelayMicroseconds: 0) { code, flags, down in
+        recordedClearKeys.append((code: code, hasCmd: flags.contains(.maskCommand), down: down))
+    }
+    expectEqual(recordedClearKeys.count, 4, "清框应发送 4 个硬件键事件（⌘A down/up + Delete down/up）")
+    if recordedClearKeys.count == 4 {
+        expect(recordedClearKeys[0].code == 0x00 && recordedClearKeys[0].hasCmd && recordedClearKeys[0].down, "第 1 键应为 ⌘A down")
+        expect(recordedClearKeys[1].code == 0x00 && recordedClearKeys[1].hasCmd && !recordedClearKeys[1].down, "第 2 键应为 ⌘A up")
+        expect(recordedClearKeys[2].code == 0x33 && !recordedClearKeys[2].hasCmd && recordedClearKeys[2].down, "第 3 键应为 Delete down")
+        expect(recordedClearKeys[3].code == 0x33 && !recordedClearKeys[3].hasCmd && !recordedClearKeys[3].down, "第 4 键应为 Delete up")
+    }
+    expect(!recordedClearKeys.contains(where: { $0.code == 0x35 }), "锁屏清框严禁发送 Esc (0x35) 导致显示器熄屏")
+
+    // ------------------------------------------------------------
+    // 场景 2（Bug #2B）：dimToZeroVerified 与 setBrightnessVerified 严格遵守总时间预算，绝不拖死客户端
+    // ------------------------------------------------------------
+    let fakeSvc = NSObject()
+    let slowDDC = Arm64DDCController(transport: Arm64DDCTransport(
+        resolveService: { fakeSvc },
+        readVCP: { _, _ in
+            usleep(60_000)
+            return nil
+        },
+        writeVCP: { _, _, _ in false },
+        sleepMicroseconds: { us in usleep(min(us, 60_000)) }
+    ))
+    let t0 = Date()
+    let dimBudgetRes = slowDDC.dimToZeroVerified(maxDurationSeconds: 0.20)
+    let dimElapsed = Date().timeIntervalSince(t0)
+    expect(!dimBudgetRes.ok, "I2C 阻塞耗尽预算时 dimToZeroVerified 必须返回 ok=false")
+    expect(dimElapsed < 0.7, "dimToZeroVerified 必须在预算附近迅速中止（实际 \(String(format: "%.2f", dimElapsed))s）")
+
+    let t1 = Date()
+    let setBudgetRes = slowDDC.setBrightnessVerified(45, maxDurationSeconds: 0.20)
+    let setElapsed = Date().timeIntervalSince(t1)
+    expect(!setBudgetRes.ok, "I2C 阻塞耗尽预算时 setBrightnessVerified 必须返回 ok=false")
+    expect(setElapsed < 0.7, "setBrightnessVerified 必须在预算附近迅速中止（实际 \(String(format: "%.2f", setElapsed))s）")
+
+    // ------------------------------------------------------------
+    // 场景 3（Bug #4）：sunshine.conf 显式锁定 encoder = videotoolbox；sunshineReady == false 时 /api/session/wake 必须返回 HTTP 503 且释放电源断言
+    // ------------------------------------------------------------
+    let unreadyBin = tmpDir.appendingPathComponent("mock-sunshine-unready.sh")
+    let unreadyScript = """
+    #!/bin/sh
+    echo "Info: Booting without ready banner"
+    trap 'exit 0' TERM INT
+    while true; do sleep 0.1; done
+    """
+    try? Data(unreadyScript.utf8).write(to: unreadyBin)
+    try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: unreadyBin.path)
+
+    let unreadyConfDir = tmpDir.appendingPathComponent("conf-unready", isDirectory: true)
+    let unreadyMgr = SunshineManager(executablePath: unreadyBin.path, configDirectoryURL: unreadyConfDir)
+    let confURL = try? unreadyMgr.prepareIsolatedConfiguration()
+    expect(confURL != nil, "prepareIsolatedConfiguration 应成功写入隔离配置")
+    if let confURL, let confStr = try? String(contentsOf: confURL, encoding: .utf8) {
+        expect(confStr.contains("encoder = videotoolbox"), "隔离 sunshine.conf 必须显式包含 encoder = videotoolbox")
+    }
+
+    let powerLock = NSLock()
+    var nextAssertionID: IOPMAssertionID = 100
+    var activeDisplayAssertions: Set<IOPMAssertionID> = []
+    var activeUserAssertions: Set<IOPMAssertionID> = []
+    let mockPowerHelper = LockAndPowerHelper(backend: PowerAssertionBackend(
+        declareUserActivity: { _ in
+            powerLock.lock()
+            defer { powerLock.unlock() }
+            nextAssertionID += 1
+            activeUserAssertions.insert(nextAssertionID)
+            return nextAssertionID
+        },
+        releaseAssertion: { aid in
+            powerLock.lock()
+            defer { powerLock.unlock() }
+            activeUserAssertions.remove(aid)
+            activeDisplayAssertions.remove(aid)
+        },
+        acquirePreventDisplaySleep: { _ in
+            powerLock.lock()
+            defer { powerLock.unlock() }
+            nextAssertionID += 1
+            activeDisplayAssertions.insert(nextAssertionID)
+            return nextAssertionID
+        }
+    ))
+
+    let unreadyCtrl = OfficeCompanionController(
+        sunshineManager: unreadyMgr,
+        hostName: "Unready-Mac",
+        hardwareActionsEnabled: false,
+        powerHelper: mockPowerHelper
+    )
+    // 使用极短超时避免测试等待 6 秒：通过将可执行路径指向不存在路径模拟安装缺失 + 启动已运行但未 ready 两种 503 分支
+    let missingMgr = SunshineManager(
+        executablePath: tmpDir.appendingPathComponent("non-existent-sunshine").path,
+        configDirectoryURL: tmpDir.appendingPathComponent("conf-missing", isDirectory: true)
+    )
+    let missingCtrl = OfficeCompanionController(
+        sunshineManager: missingMgr,
+        hostName: "Missing-Mac",
+        hardwareActionsEnabled: false,
+        powerHelper: mockPowerHelper
+    )
+
+    let sem3 = DispatchSemaphore(value: 0)
+    Task {
+        _ = await missingCtrl.prepareSession(enableSunshine: false, standbyModeEnabled: true, preventSystemSleepInStandby: false)
+        let missingWake = await missingCtrl.wakeSession(CompanionWakeRequest(preset: "landscape_1152"))
+        expectEqual(missingWake.status, 503, "Sunshine 未安装时 wakeSession 必须返回 503")
+        expect(!missingCtrl.isHoldingDisplayPowerAssertions, "wakeSession 提前失败返回后必须立即释放 PreventDisplaySleep 与 UserIsActive 断言")
+
+        // 启动一个进程存活但永远不打印 Starting main loop 的 Sunshine，再调用 wakeSession 验证 alreadyRunning && !sunshineReady 必返 503
+        _ = await unreadyCtrl.prepareSession(enableSunshine: false, standbyModeEnabled: true, preventSystemSleepInStandby: false)
+        try? unreadyMgr.start()
+        try? await Task.sleep(nanoseconds: 120_000_000)
+        expect(unreadyMgr.isRunning && !unreadyMgr.isReady, "未就绪 Mock 进程应处于 running=true, ready=false")
+        let unreadyWake = await unreadyCtrl.wakeSession(CompanionWakeRequest(preset: "landscape_1152"))
+        expectEqual(unreadyWake.status, 503, "Sunshine 已运行但 sunshineReady == false 时 wakeSession 必须严格返回 HTTP 503")
+        expectEqual(unreadyWake.body["error"] as? String, "sunshine_not_ready", "503 错误码必须为 sunshine_not_ready")
+        expectEqual(unreadyWake.body["sunshineReady"] as? Bool, false, "503 响应必须诚实返回 sunshineReady=false")
+        unreadyMgr.stop()
+        _ = await unreadyCtrl.shutdownAndRestore(reason: .hostShutdown)
+        sem3.signal()
+    }
+    _ = sem3.wait(timeout: .now() + 5.0)
+
+    // ------------------------------------------------------------
+    // 场景 4（Bug #1 + #2A + #5C + #6）：
+    // - 120ms 内重连不被旧 disconnect 反杀
+    // - 待命空闲/旧代次 applyPrivacy 安全拒绝（HTTP 409）且绝不触发硬件回调
+    // - 0 物理屏断开且存在 remote-restore-state.json 时绝不删除基线文件
+    // - 孤儿解锁看门狗超时自动释放断言并锁屏；收到新 wake 则取消看门狗
+    // - POST /api/session/disconnect 携带 graceSeconds 宽限期内重连取消，超时后自动归位并锁屏
+    // ------------------------------------------------------------
+    let readyBin = tmpDir.appendingPathComponent("mock-sunshine-ready.sh")
+    let readyScript = """
+    #!/bin/sh
+    echo "Info: Starting main loop"
+    trap 'exit 0' TERM INT
+    while true; do sleep 0.1; done
+    """
+    try? Data(readyScript.utf8).write(to: readyBin)
+    try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: readyBin.path)
+
+    let mgr = SunshineManager(executablePath: readyBin.path, configDirectoryURL: tmpDir.appendingPathComponent("conf-ready", isDirectory: true))
+    let ctrl = OfficeCompanionController(
+        sunshineManager: mgr,
+        hostName: "LAN8-Mac",
+        hardwareActionsEnabled: false,
+        powerHelper: mockPowerHelper
+    )
+    ctrl.postRestoreLockDelayNanoseconds = 60_000_000
+    ctrl.orphanUnlockWatchdogNanoseconds = 180_000_000
+
+    let baselinePath = tmpDir.appendingPathComponent("remote-restore-state.json").path
+    let token = "LAN8FIX1"
+    let port: UInt16 = 19471
+    let logFile = tmpDir.appendingPathComponent("lan8-companion.log")
+    let server = OfficeCompanionServer(port: port, token: token, controller: ctrl, logFileURL: logFile)
+    _ = try? server.start()
+    defer { server.stop() }
+    usleep(120_000)
+
+    let reqURL: (String) -> URL = { path in
+        URL(string: "http://127.0.0.1:\(port)\(path)")!
+    }
+
+    let lockCounterLock = NSLock()
+    var lockTriggerCount = 0
+    var privacyInvocations = 0
+    ctrl.onLockAndSleepExecuted = {
+        lockCounterLock.lock()
+        lockTriggerCount += 1
+        lockCounterLock.unlock()
+    }
+    ctrl.simulatedPrivacyHandler = { ddcDim, blackout in
+        lockCounterLock.lock()
+        privacyInvocations += 1
+        lockCounterLock.unlock()
+        return (ddcDimmed: ddcDim, blackoutEnabled: blackout)
+    }
+
+    let sem4 = DispatchSemaphore(value: 0)
+    Task {
+        _ = await ctrl.prepareSession(
+            enableSunshine: false,
+            restoreStatePath: baselinePath,
+            standbyModeEnabled: true,
+            preventSystemSleepInStandby: false,
+            lockAndSleepOnDisconnect: true
+        )
+
+        // 4.1 待命空闲态调用 POST /api/privacy 试图压暗必须被 HTTP 409 安全拒绝，且绝不触碰 DDC 回调
+        let idlePrivacyResp = httpRequestSync(
+            url: reqURL("/api/privacy"),
+            method: "POST",
+            token: token,
+            body: Data("{\"ddcDim\":true}".utf8)
+        )
+        expectEqual(idlePrivacyResp.status, 409, "待命空闲态（Sunshine 未运行）收到压暗请求必须返回 HTTP 409 安全拒绝")
+        expectEqual(privacyInvocations, 0, "待命空闲态被拒的 /api/privacy 绝不可触发底层 DDC 压暗")
+
+        // 4.2 唤醒会话 -> 拿到旧代次 -> 再发起一次新 wake 推进代次 -> 旧代次 returnToStandby 必须空操作，绝不反杀新会话
+        let wake1 = await ctrl.wakeSession(CompanionWakeRequest(preset: "landscape_1152"))
+        expectEqual(wake1.status, 200, "首次 wakeSession 应返回 200")
+        let oldGen = ctrl.currentSessionGeneration()
+
+        // 模拟旧会话发起 disconnect，但随后 40ms 内手机立即发起重连（HTTP POST /api/session/disconnect + 40ms 后 wakeSession）
+        let discGraceResp = httpRequestSync(
+            url: reqURL("/api/session/disconnect"),
+            method: "POST",
+            token: token,
+            body: Data("{\"stopRemote\":true,\"graceSeconds\":0.25}".utf8)
+        )
+        expectEqual(discGraceResp.status, 200, "带 graceSeconds 的 /api/session/disconnect 应返回 200")
+        if let dict = try? JSONSerialization.jsonObject(with: discGraceResp.data) as? [String: Any] {
+            expectEqual(dict["graceSeconds"] as? Double, 0.25, "disconnect 响应应回显钳制后的 graceSeconds")
+        }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        // 宽限期内新 wake 到来：必须取消宽限断开任务并推进代次
+        let wake2 = await ctrl.wakeSession(CompanionWakeRequest(preset: "landscape_1152"))
+        expectEqual(wake2.status, 200, "宽限期内重连 wakeSession 应返回 200")
+
+        // 额外模拟一个拿着旧代次 oldGen 的滞后 returnToStandby 与滞后 applyPrivacy
+        _ = await ctrl.returnToStandby(triggerLockAndSleepIfEnabled: true, expectedGeneration: oldGen)
+        let stalePrivacy = await ctrl.applyPrivacy(ddcDim: true, blackout: nil, expectedGeneration: oldGen)
+        expect(stalePrivacy.rejected, "携带旧会话代次的 applyPrivacy 必须被安全拒绝")
+        expectEqual(privacyInvocations, 0, "旧会话代次的 applyPrivacy 绝不可触碰底层 DDC")
+
+        // 等待超过原 0.25s 宽限期，确认新会话仍然健在且未误触发锁屏
+        try? await Task.sleep(nanoseconds: 320_000_000)
+        expect(mgr.isRunning, "宽限期内重连且旧代次断开被忽略后，Sunshine 必须保持运行绝不被反杀")
+        let locksAfterReconnect = lockCounterLock.withLock { lockTriggerCount }
+        expectEqual(locksAfterReconnect, 0, "宽限期内重连取消旧断开后，锁屏次数必须仍为 0")
+
+        // 4.3 活跃态合法 /api/privacy 必须返回 HTTP 200 并生效
+        let activePrivacyResp = httpRequestSync(
+            url: reqURL("/api/privacy"),
+            method: "POST",
+            token: token,
+            body: Data("{\"ddcDim\":true}".utf8)
+        )
+        expectEqual(activePrivacyResp.status, 200, "活跃远控态下的 /api/privacy 应返回 200")
+        expectEqual(privacyInvocations, 1, "活跃远控态下的 /api/privacy 应执行 1 次底层 DDC")
+
+        // 4.4 0 物理屏断开且磁盘存在 remote-restore-state.json：绝不可删除基线文件（严守 GREEN_LOCK-1）
+        try? Data("{\"displayID\":1,\"width\":1920,\"height\":1080}".utf8).write(to: URL(fileURLWithPath: baselinePath))
+        ctrl.simulatedOnlinePhysicalDisplayCount = 0
+        let zeroPhysRestore = await ctrl.returnToStandby(triggerLockAndSleepIfEnabled: false)
+        expect(!zeroPhysRestore.restoredResolution, "0 物理屏且存在物理基线文件时，returnToStandby 必须如实返回 restoredResolution=false")
+        expect(fm.fileExists(atPath: baselinePath), "0 物理屏未完成物理还原时，严禁删除 remote-restore-state.json（GREEN_LOCK-1）")
+        ctrl.simulatedOnlinePhysicalDisplayCount = 1
+
+        // 4.5 孤儿解锁看门狗：解锁成功但 180ms 内未收到 wake -> 自动释放两项电源断言并按开关锁屏
+        ctrl.simulatedScreenLocked = true
+        ctrl.simulatedUnlockExecutor = { _ in true }
+        let chal1 = ctrl.issueUnlockChallenge()
+        let cipher1 = encryptUnlockPasswordForTest(password: "Watchdog#1", token: token, challengeId: chal1.challengeId, nonceBase64: chal1.nonceBase64)!
+        let unlock1 = await ctrl.performEncryptedUnlock(challengeId: chal1.challengeId, ciphertextBase64: cipher1, token: token)
+        expectEqual(unlock1.status, 200, "孤儿看门狗测试：首次加密解锁应返回 200")
+        expect(ctrl.isHoldingDisplayPowerAssertions, "解锁成功后应先持有 PreventDisplaySleep + UserIsActive 断言")
+
+        // 等待看门狗到期（180ms + 缓冲）
+        try? await Task.sleep(nanoseconds: 320_000_000)
+        expect(!ctrl.isHoldingDisplayPowerAssertions, "孤儿解锁超时未收到 wake 后，看门狗必须自动释放两项电源断言")
+        let locksAfterWatchdog = lockCounterLock.withLock { lockTriggerCount }
+        expectEqual(locksAfterWatchdog, 1, "孤儿解锁超时后应按 lockAndSleepOnDisconnect=true 自动安全锁屏")
+
+        // 4.6 解锁后在看门狗到期前立即 wakeSession -> 看门狗被取消，不释放断言也不锁屏
+        ctrl.simulatedScreenLocked = true
+        let chal2 = ctrl.issueUnlockChallenge()
+        let cipher2 = encryptUnlockPasswordForTest(password: "Watchdog#2", token: token, challengeId: chal2.challengeId, nonceBase64: chal2.nonceBase64)!
+        let unlock2 = await ctrl.performEncryptedUnlock(challengeId: chal2.challengeId, ciphertextBase64: cipher2, token: token)
+        expectEqual(unlock2.status, 200, "二次加密解锁应返回 200")
+        let wakeAfterUnlock = await ctrl.wakeSession(CompanionWakeRequest(preset: "landscape_1152"))
+        expectEqual(wakeAfterUnlock.status, 200, "解锁后立即 wakeSession 应返回 200")
+        try? await Task.sleep(nanoseconds: 260_000_000)
+        expect(mgr.isRunning && ctrl.isHoldingDisplayPowerAssertions, "收到 wakeSession 取消看门狗后，Sunshine 与电源断言必须继续保持活跃")
+        let locksStillOne = lockCounterLock.withLock { lockTriggerCount }
+        expectEqual(locksStillOne, 1, "看门狗被 wakeSession 取消后绝不可误锁屏")
+
+        // 4.7 宽限期满无重连：POST /api/session/disconnect(graceSeconds=0.15) 到期自动停 Sunshine 并触发锁屏
+        let discFinalResp = httpRequestSync(
+            url: reqURL("/api/session/disconnect"),
+            method: "POST",
+            token: token,
+            body: Data("{\"stopRemote\":true,\"graceSeconds\":0.15}".utf8)
+        )
+        expectEqual(discFinalResp.status, 200, "最终带 graceSeconds 的断开应返回 200")
+        try? await Task.sleep(nanoseconds: 420_000_000)
+        expect(!mgr.isRunning, "宽限期满无重连后应自动停 Sunshine 回归零紫点待命")
+        let locksFinal = lockCounterLock.withLock { lockTriggerCount }
+        expectEqual(locksFinal, 2, "宽限期满归位后应触发自动锁屏")
+
+        // 额外验证 graceSeconds 上限钳制（999 -> 120）
+        let clampResp = httpRequestSync(
+            url: reqURL("/api/session/disconnect"),
+            method: "POST",
+            token: token,
+            body: Data("{\"stopRemote\":false,\"graceSeconds\":999}".utf8)
+        )
+        expectEqual(clampResp.status, 200, "超大 graceSeconds 应被安全钳制而非报错")
+        if let dict = try? JSONSerialization.jsonObject(with: clampResp.data) as? [String: Any] {
+            expectEqual(dict["graceSeconds"] as? Double, 120.0, "graceSeconds 必须安全钳制在上限 120 秒")
+        }
+
+        _ = await ctrl.shutdownAndRestore(reason: .hostShutdown)
+        sem4.signal()
+    }
+    _ = sem4.wait(timeout: .now() + 8.0)
+}
+
 // MARK: - 入口执行
 
 @main
@@ -2094,6 +2415,7 @@ struct HelperCoreTestsMain {
         testEncryptedUnlockAndDisconnectLockBehavior()
         testLockRaceGuardAndLogPersistence()
         testUnlockSerializationBoundedDDCAndUserActivityStateMachine()
+        testLANEightBugFixesEndToEnd()
 
         print("HelperCoreTests completed: \(totalAssertions - failedAssertions)/\(totalAssertions) assertions passed (failed: \(failedAssertions))")
         exit(failedAssertions == 0 ? 0 : 1)

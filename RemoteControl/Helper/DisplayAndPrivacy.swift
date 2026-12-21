@@ -81,6 +81,12 @@ public final class Arm64DDCController {
         return didDimBrightness
     }
 
+    public var hasModifiedBrightness: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return didModifyBrightness
+    }
+
     public var savedBrightnessSnapshot: Int? {
         lock.lock()
         defer { lock.unlock() }
@@ -362,13 +368,17 @@ public final class Arm64DDCController {
     }
 
     /// 仅将纯背光亮度（VCP 0x10）压至 0 并执行 120ms 写后回读校验（最多 3 次退避重试）。
-    /// 首次发现/读取包进最多 6 次 × 300ms 有界退避重试（覆盖切分辨率后 DisplayPort 1–2s 链路重握手期）；
+    /// 首次发现/读取包进最多 6 次 × 300ms 有界退避重试（覆盖切分辨率后 DisplayPort 1–2s 链路重握手期），
+    /// 并受总时间预算 maxDurationSeconds（默认 4.5s，短于客户端 6.0s 超时）硬截断；
     /// 绝不触碰对比度（0x12）与 RGB 增益（0x16/0x18/0x1A）；绝不把 0 覆写成原始亮度快照。
     @discardableResult
-    public func dimToZeroVerified() -> (ok: Bool, supported: Bool, originalBrightness: Int?) {
+    public func dimToZeroVerified(
+        maxDurationSeconds: TimeInterval = 4.5
+    ) -> (ok: Bool, supported: Bool, originalBrightness: Int?) {
         lock.lock()
         defer { lock.unlock() }
-        guard let reading = readBrightnessWithRetryLocked() else {
+        let deadline = Date().addingTimeInterval(max(0.05, maxDurationSeconds))
+        guard let reading = readBrightnessWithRetryLocked(deadline: deadline) else {
             return (false, false, savedOriginalBrightness)
         }
 
@@ -376,7 +386,7 @@ public final class Arm64DDCController {
             savedOriginalBrightness = reading.current
         }
 
-        let verified = writeBrightnessVerifiedLocked(0)
+        let verified = writeBrightnessVerifiedLocked(0, deadline: deadline)
         if verified {
             didDimBrightness = true
             didModifyBrightness = true
@@ -385,19 +395,24 @@ public final class Arm64DDCController {
     }
 
     /// 按手机滑块设定指定亮度（0...100，纯单通道 VCP 0x10 + 120ms 回读验证 + 最多 3 次退避重试）。
-    /// 首次发现/读取同样带最多 6 次 × 300ms 重握手期退避重试；若尚未快照原亮度且当前值 > 0，自动快照供退出还原。
+    /// 首次发现/读取同样带最多 6 次 × 300ms 重握手期退避重试，并受总时间预算 maxDurationSeconds（默认 4.5s）硬截断；
+    /// 若尚未快照原亮度且当前值 > 0，自动快照供退出还原。
     @discardableResult
-    public func setBrightnessVerified(_ targetValue: Int) -> (ok: Bool, supported: Bool, brightness: Int?) {
+    public func setBrightnessVerified(
+        _ targetValue: Int,
+        maxDurationSeconds: TimeInterval = 4.5
+    ) -> (ok: Bool, supported: Bool, brightness: Int?) {
         let clamped = max(0, min(100, targetValue))
         lock.lock()
         defer { lock.unlock() }
-        guard let reading = readBrightnessWithRetryLocked() else {
+        let deadline = Date().addingTimeInterval(max(0.05, maxDurationSeconds))
+        guard let reading = readBrightnessWithRetryLocked(deadline: deadline) else {
             return (false, false, nil)
         }
         if savedOriginalBrightness == nil && reading.current > 0 {
             savedOriginalBrightness = reading.current
         }
-        let verified = writeBrightnessVerifiedLocked(clamped)
+        let verified = writeBrightnessVerifiedLocked(clamped, deadline: deadline)
         if verified {
             didModifyBrightness = true
             didDimBrightness = (clamped == 0)
@@ -1003,13 +1018,16 @@ public final class HeadlessVirtualDisplayController {
 public struct PowerAssertionBackend {
     public let declareUserActivity: (_ reason: String) -> IOPMAssertionID?
     public let releaseAssertion: (_ id: IOPMAssertionID) -> Void
+    public let acquirePreventDisplaySleep: ((_ reason: String) -> IOPMAssertionID?)?
 
     public init(
         declareUserActivity: @escaping (_ reason: String) -> IOPMAssertionID?,
-        releaseAssertion: @escaping (_ id: IOPMAssertionID) -> Void
+        releaseAssertion: @escaping (_ id: IOPMAssertionID) -> Void,
+        acquirePreventDisplaySleep: ((_ reason: String) -> IOPMAssertionID?)? = nil
     ) {
         self.declareUserActivity = declareUserActivity
         self.releaseAssertion = releaseAssertion
+        self.acquirePreventDisplaySleep = acquirePreventDisplaySleep
     }
 }
 
@@ -1023,6 +1041,10 @@ public final class LockAndPowerHelper {
 
     public init(backend: PowerAssertionBackend? = nil) {
         self.backend = backend
+    }
+
+    public var usesCustomBackend: Bool {
+        backend != nil
     }
 
     deinit {
@@ -1133,6 +1155,34 @@ public final class LockAndPowerHelper {
     @discardableResult
     public func acquirePreventDisplaySleep(reason: String = "ScreenClipRemoteSessionActive") -> Bool {
         lock.lock()
+        if preventDisplaySleepAssertionID != 0 {
+            lock.unlock()
+            return true
+        }
+        lock.unlock()
+
+        if let backend {
+            let newID: IOPMAssertionID?
+            if let acquireDisplay = backend.acquirePreventDisplaySleep {
+                newID = acquireDisplay(reason)
+            } else {
+                newID = 9001
+            }
+            guard let validID = newID, validID != 0 else { return false }
+            lock.lock()
+            if preventDisplaySleepAssertionID == 0 {
+                preventDisplaySleepAssertionID = validID
+                lock.unlock()
+                return true
+            }
+            lock.unlock()
+            if backend.acquirePreventDisplaySleep != nil {
+                backend.releaseAssertion(validID)
+            }
+            return true
+        }
+
+        lock.lock()
         defer { lock.unlock() }
         if preventDisplaySleepAssertionID != 0 {
             return true
@@ -1158,7 +1208,13 @@ public final class LockAndPowerHelper {
         preventDisplaySleepAssertionID = 0
         lock.unlock()
         if aid != 0 {
-            IOPMAssertionRelease(aid)
+            if let backend {
+                if backend.acquirePreventDisplaySleep != nil {
+                    backend.releaseAssertion(aid)
+                }
+            } else {
+                IOPMAssertionRelease(aid)
+            }
         }
     }
 
@@ -1209,10 +1265,34 @@ public final class LockAndPowerHelper {
         }
     }
 
+    /// 第 2 轮锁屏密码重试前安全清空输入框：仅发送硬件 ⌘A（0x00 + .maskCommand）+ Delete（0x33）；
+    /// 严禁发送 0x35（Esc 键会在 macOS 锁屏界面立即触发显示器熄屏）。
+    public static func clearLockScreenInputBox(
+        source: CGEventSource? = nil,
+        stepDelayMicroseconds: UInt32 = 12_000,
+        postKey: ((CGKeyCode, CGEventFlags, Bool) -> Void)? = nil
+    ) {
+        let emit: (CGKeyCode, CGEventFlags, Bool) -> Void = postKey ?? { code, flags, down in
+            postHardwareKey(keyCode: code, flags: flags, keyDown: down, source: source)
+        }
+        let keyCodeA: CGKeyCode = 0x00
+        let keyCodeDelete: CGKeyCode = 0x33
+
+        emit(keyCodeA, [.maskCommand], true)
+        if stepDelayMicroseconds > 0 { usleep(stepDelayMicroseconds) }
+        emit(keyCodeA, [.maskCommand], false)
+        if stepDelayMicroseconds > 0 { usleep(stepDelayMicroseconds * 2) }
+
+        emit(keyCodeDelete, [], true)
+        if stepDelayMicroseconds > 0 { usleep(stepDelayMicroseconds) }
+        emit(keyCodeDelete, [], false)
+        if stepDelayMicroseconds > 0 { usleep(stepDelayMicroseconds * 2) }
+    }
+
     /// 免 root 硬件 CGEvent 锁屏解锁引擎（根治熄屏首解黑屏空窗）：
     /// 1) 若处于熄屏态先轮询等待 CGDisplayIsAsleep == 0（每 50ms，最长 2.5s），亮屏后再等 600ms 让 loginwindow 稳住输入焦点；
-    /// 2) 鼠标微移 + 单次纯 ShiftLeft 唤醒聚焦密码框（严禁发 Escape！）+ 400ms + 硬件 CGEvent 逐键 + Return + 轮询最长 2.2s；
-    /// 3) 若从冷熄屏唤醒且首轮未解开，自动执行 1 次内部重试（450ms 聚焦 + 2.2s 轮询），确保首击必通。
+    /// 2) 鼠标微移 + 单次纯 ShiftLeft 唤醒聚焦密码框（严禁发 Esc 0x35！）+ 400ms + 硬件 CGEvent 逐键 + Return + 轮询最长 2.2s；
+    /// 3) 若从冷熄屏唤醒且首轮未解开，自动执行 1 次内部重试：先发送 ⌘A + Delete 安全清空残留半截字符，再完整重打密码并轮询。
     public static func performHardwareScreenUnlock(password: String, maxWaitSeconds: TimeInterval = 2.2) -> Bool {
         guard let strokes = KeyCodeMapper.mapString(password), !strokes.isEmpty else {
             return false
@@ -1224,14 +1304,24 @@ public final class LockAndPowerHelper {
         usleep(initiallyAsleep ? 600_000 : 300_000)
 
         let pollBudget = max(0.5, maxWaitSeconds)
-        if attemptHardwareUnlockPass(strokes: strokes, focusWaitMicroseconds: 400_000, pollMaxSeconds: pollBudget) {
+        if attemptHardwareUnlockPass(
+            strokes: strokes,
+            focusWaitMicroseconds: 400_000,
+            pollMaxSeconds: pollBudget,
+            clearInputBoxBeforeTyping: false
+        ) {
             return true
         }
 
-        // 若从冷熄屏唤醒且首轮未解开（loginwindow 尚在淡入），自动执行 1 次内部重试，无需手机端报错重来
+        // 若从冷熄屏唤醒且首轮未解开（loginwindow 尚在淡入），自动执行 1 次内部重试，先 ⌘A + Delete 安全清框再打密码
         if initiallyAsleep && isScreenLocked() {
             waitForDisplayAwake(displayID: mainDisplay, maxWaitSeconds: 1.0)
-            if attemptHardwareUnlockPass(strokes: strokes, focusWaitMicroseconds: 450_000, pollMaxSeconds: pollBudget) {
+            if attemptHardwareUnlockPass(
+                strokes: strokes,
+                focusWaitMicroseconds: 450_000,
+                pollMaxSeconds: pollBudget,
+                clearInputBoxBeforeTyping: true
+            ) {
                 return true
             }
         }
@@ -1248,12 +1338,13 @@ public final class LockAndPowerHelper {
     private static func attemptHardwareUnlockPass(
         strokes: [KeyStrokeSpec],
         focusWaitMicroseconds: UInt32,
-        pollMaxSeconds: TimeInterval
+        pollMaxSeconds: TimeInterval,
+        clearInputBoxBeforeTyping: Bool
     ) -> Bool {
         let src = CGEventSource(stateID: .hidSystemState) ?? CGEventSource(stateID: .combinedSessionState)
         src?.localEventsSuppressionInterval = 0.0
 
-        // 轻微移鼠 + 单次纯 ShiftLeft 按下抬起唤醒并聚焦锁屏密码框（绝不按 Escape，锁屏按 Esc 会直接熄屏！）
+        // 轻微移鼠 + 单次纯 ShiftLeft 按下抬起唤醒并聚焦锁屏密码框（严禁按 Esc 0x35，锁屏按 Esc 会直接熄屏）
         let cur = CGEvent(source: nil)?.location ?? CGPoint(x: 200, y: 200)
         let nudged = CGPoint(x: cur.x + 2, y: cur.y + 2)
         if let m1 = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: nudged, mouseButton: .left) {
@@ -1271,6 +1362,10 @@ public final class LockAndPowerHelper {
         postHardwareKey(keyCode: KeyCodeMapper.keyCodeShiftLeft, flags: [], keyDown: false, source: src)
 
         usleep(focusWaitMicroseconds)
+
+        if clearInputBoxBeforeTyping {
+            clearLockScreenInputBox(source: src)
+        }
 
         for stroke in strokes {
             if stroke.needsShift {

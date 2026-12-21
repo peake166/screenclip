@@ -245,6 +245,7 @@ public final class SunshineManager {
             "sunshine_name = \(hostName)",
             "address_family = both",
             "min_log_level = info",
+            "encoder = videotoolbox",
             "credentials_file = \(credentialsURL.path)",
             "file_state = \(stateURL.path)",
             "pkey = \(pkeyURL.path)",

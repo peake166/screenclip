@@ -752,9 +752,11 @@ public struct CompanionPrivacyRequest: Codable, Equatable {
 
 public struct CompanionDisconnectRequest: Codable, Equatable {
     public let stopRemote: Bool?
+    public let graceSeconds: Double?
 
-    public init(stopRemote: Bool? = nil) {
+    public init(stopRemote: Bool? = nil, graceSeconds: Double? = nil) {
         self.stopRemote = stopRemote
+        self.graceSeconds = graceSeconds
     }
 }
 
