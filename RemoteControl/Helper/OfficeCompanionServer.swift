@@ -415,6 +415,8 @@ public final class OfficeCompanionController {
     public var postRestoreLockDelayNanoseconds: UInt64 = 1_200_000_000
     /// 孤儿解锁看门狗超时时长（默认 45s，解锁后未拉起推流则自动释放电源断言并按开关锁屏；单测可按需缩短）
     public var orphanUnlockWatchdogNanoseconds: UInt64 = 45_000_000_000
+    /// 切换音频推流模式重启 Sunshine 等待就绪超时（默认 5.0s；单测可按需缩短以快速验证失败回滚路径）
+    public var audioRestartTimeoutSeconds: TimeInterval = 5.0
     /// 异步锁屏生效轮询上限（默认 1.5s）
     public var lockTransitionPollingTimeoutSeconds: TimeInterval = 1.5
     /// 仅用于无硬件单测注入模拟锁屏执行（用于验证 lockTransitionInFlight 守卫与异步生效窗口）
@@ -768,8 +770,10 @@ public final class OfficeCompanionController {
             try? await Task.sleep(nanoseconds: 700_000_000)
         }
 
+        let wantAudio = req.streamAudio ?? false
         var sunshineReady = alreadyRunning && sunshineManager.isReady
         if !alreadyRunning {
+            sunshineManager.setStreamAudioEnabled(wantAudio)
             guard sunshineManager.isInstalled else {
                 return (false, 503, [
                     "ok": false,
@@ -798,6 +802,13 @@ public final class OfficeCompanionController {
                     "message": "Sunshine 启动后意外退出，请检查录屏权限或日志"
                 ])
             }
+        } else if req.streamAudio != nil && sunshineManager.streamAudioEnabled != wantAudio {
+            // 热保活重连期间若手机端更改了「同步 Mac 声音」开关，更新配置并安全重启 Sunshine 等待就绪
+            sunshineManager.setStreamAudioEnabled(wantAudio)
+            sunshineReady = await sunshineManager.restartAndWaitUntilReady(
+                timeoutSeconds: 5.0,
+                tcpPortToProbe: sunshineReadyTCPPort
+            )
         } else if let tcpPort = sunshineReadyTCPPort, !sunshineReady {
             sunshineReady = SunshineManager.probeLocalTCPPortReachable(port: tcpPort, timeoutSeconds: 0.15)
         }
@@ -828,10 +839,73 @@ public final class OfficeCompanionController {
             "alreadyRunning": alreadyRunning,
             "sunshineRunning": sunshineManager.isRunning,
             "sunshineReady": sunshineReady,
+            "streamAudioEnabled": sunshineManager.streamAudioEnabled,
             "standbyMode": isStandbyModeEnabled,
             "headlessVirtualActive": isHeadlessVirtualActive,
             "onlineDisplayCount": currentOnlinePhysicalDisplayCount(),
             "displayPreset": currentPreset
+        ])
+    }
+
+    /// 方案 B：动态切换「同步 Mac 声音到手机」（默认关闭 = 静音办公模式 zero Core Audio Tap）。
+    /// 严守单向锁序（仅持 wakeTurn），校验会话代次防跨会话串扰；
+    /// 若 Sunshine 正在运行且开关发生变化，则安全重启 Sunshine 并等待就绪；
+    /// 重启失败或未就绪时必须回滚 streamAudioEnabled 并停止未就绪残余进程，杜绝状态漂移与残留紫点。
+    public func applyAudioSync(
+        enabled: Bool,
+        expectedGeneration: UInt64? = nil
+    ) async -> (ok: Bool, status: Int, body: [String: Any]) {
+        await acquireWakeTurn()
+        defer { releaseWakeTurn() }
+
+        if let expectedGen = expectedGeneration {
+            let currentGen = stateLock.withLock { self.sessionGeneration }
+            if currentGen != expectedGen {
+                return (false, 409, [
+                    "ok": false,
+                    "error": "stale_session",
+                    "streamAudioEnabled": sunshineManager.streamAudioEnabled,
+                    "sunshineRestarted": false,
+                    "message": "远控会话已变更，请重试"
+                ])
+            }
+        }
+
+        let prevAudio = sunshineManager.streamAudioEnabled
+        let changed = (prevAudio != enabled)
+        if changed {
+            sunshineManager.setStreamAudioEnabled(enabled)
+        }
+
+        var restarted = false
+        if sunshineManager.isRunning && changed {
+            restarted = true
+            let ready = await sunshineManager.restartAndWaitUntilReady(
+                timeoutSeconds: max(0.1, audioRestartTimeoutSeconds),
+                tcpPortToProbe: sunshineReadyTCPPort
+            )
+            if !sunshineManager.isRunning || !ready {
+                // 失败回滚内存开关，确保下次重试时 changed == true 绝不误判无变化返 200；同时清理未就绪残余进程防紫点滞留
+                sunshineManager.setStreamAudioEnabled(prevAudio)
+                if sunshineManager.isRunning {
+                    sunshineManager.stop()
+                }
+                onStatusChanged?()
+                return (false, 503, [
+                    "ok": false,
+                    "error": "sunshine_not_ready",
+                    "streamAudioEnabled": prevAudio,
+                    "sunshineRestarted": true,
+                    "message": "切换音频推流模式后 Sunshine 尚未就绪，请稍后重试"
+                ])
+            }
+        }
+
+        onStatusChanged?()
+        return (true, 200, [
+            "ok": true,
+            "streamAudioEnabled": sunshineManager.streamAudioEnabled,
+            "sunshineRestarted": restarted
         ])
     }
 
@@ -1577,6 +1651,7 @@ public final class OfficeCompanionController {
             screenLocked: isLocked,
             unlockSupported: unlockCap,
             publicIPv6: ipv6,
+            streamAudioEnabled: sunshineManager.streamAudioEnabled,
             resolutions: CompanionResolutionOption.whitelistLabels,
             hostName: name
         )
@@ -2894,6 +2969,23 @@ public final class OfficeCompanionServer {
                 }
                 sendJSON(conn, status: 200, reason: "OK", object: respBody)
             }
+
+        case ("POST", "/api/audio"):
+            guard let payload = try? JSONDecoder().decode(CompanionAudioRequest.self, from: req.body) else {
+                logRequest(req, status: 400, err: "invalid_json")
+                sendJSON(conn, status: 400, reason: "Bad Request", object: ["ok": false, "error": "invalid_json"])
+                return
+            }
+            let requestGen = controller.currentSessionGeneration()
+            let res = await controller.applyAudioSync(enabled: payload.streamAudio, expectedGeneration: requestGen)
+            let restartedFlag = (res.body["sunshineRestarted"] as? Bool) ?? false
+            logRequest(
+                req,
+                status: res.status,
+                err: res.ok ? nil : (res.body["error"] as? String ?? "audio_sync_failed"),
+                extra: "streamAudio=\(payload.streamAudio) restarted=\(restartedFlag) gen=\(requestGen)"
+            )
+            sendJSON(conn, status: res.status, reason: Self.httpReason(for: res.status), object: res.body)
 
         case ("POST", "/api/voice/start"):
             var sampleRate = 16000

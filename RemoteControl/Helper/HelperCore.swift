@@ -592,6 +592,7 @@ public struct CompanionStatusResponse: Codable, Equatable {
     public let screenLocked: Bool?
     public let unlockSupported: Bool?
     public let publicIPv6: String?
+    public let streamAudioEnabled: Bool?
     public let resolutions: [String]
     public let hostName: String
 
@@ -614,6 +615,7 @@ public struct CompanionStatusResponse: Codable, Equatable {
         screenLocked: Bool? = nil,
         unlockSupported: Bool? = nil,
         publicIPv6: String? = nil,
+        streamAudioEnabled: Bool? = nil,
         resolutions: [String] = CompanionResolutionOption.whitelistLabels,
         hostName: String = HelperConstants.defaultHostName
     ) {
@@ -635,6 +637,7 @@ public struct CompanionStatusResponse: Codable, Equatable {
         self.screenLocked = screenLocked
         self.unlockSupported = unlockSupported
         self.publicIPv6 = publicIPv6
+        self.streamAudioEnabled = streamAudioEnabled
         self.resolutions = resolutions
         self.hostName = hostName
     }
@@ -669,12 +672,28 @@ public struct CompanionWakeRequest: Codable, Equatable {
     public let width: Int?
     public let height: Int?
     public let ddcDim: Bool?
+    public let streamAudio: Bool?
 
-    public init(preset: String? = nil, width: Int? = nil, height: Int? = nil, ddcDim: Bool? = nil) {
+    public init(
+        preset: String? = nil,
+        width: Int? = nil,
+        height: Int? = nil,
+        ddcDim: Bool? = nil,
+        streamAudio: Bool? = nil
+    ) {
         self.preset = preset
         self.width = width
         self.height = height
         self.ddcDim = ddcDim
+        self.streamAudio = streamAudio
+    }
+}
+
+public struct CompanionAudioRequest: Codable, Equatable {
+    public let streamAudio: Bool
+
+    public init(streamAudio: Bool) {
+        self.streamAudio = streamAudio
     }
 }
 

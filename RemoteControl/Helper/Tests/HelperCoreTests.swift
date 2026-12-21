@@ -2394,6 +2394,214 @@ func testLANEightBugFixesEndToEnd() {
     _ = sem4.wait(timeout: .now() + 8.0)
 }
 
+func testAudioSyncControlPlanB() {
+    let fm = FileManager.default
+    let tmpDir = fm.temporaryDirectory.appendingPathComponent("screenclip-audio-planb-\(UUID().uuidString)", isDirectory: true)
+    try? fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tmpDir) }
+
+    let readyBin = tmpDir.appendingPathComponent("mock-sunshine-audio.sh")
+    let readyScript = """
+    #!/bin/sh
+    echo "Info: Starting main loop"
+    trap 'exit 0' TERM INT
+    while true; do sleep 0.1; done
+    """
+    try? Data(readyScript.utf8).write(to: readyBin)
+    try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: readyBin.path)
+
+    let confDir = tmpDir.appendingPathComponent("conf", isDirectory: true)
+    let mgr = SunshineManager(executablePath: readyBin.path, configDirectoryURL: confDir)
+
+    // 1) 默认关闭（静音办公模式）：sunshine.conf 显式写入 stream_audio = disabled
+    expectEqual(mgr.streamAudioEnabled, false, "SunshineManager 默认必须关闭音频推流（静音办公模式）")
+    if let confURL = try? mgr.prepareIsolatedConfiguration(),
+       let content = try? String(contentsOf: confURL, encoding: .utf8) {
+        expect(content.contains("stream_audio = disabled"), "默认隔离 sunshine.conf 必须包含 stream_audio = disabled")
+        expect(!content.contains("stream_audio = enabled"), "默认隔离 sunshine.conf 不应包含 stream_audio = enabled")
+    } else {
+        expect(false, "prepareIsolatedConfiguration 默认写入应成功")
+    }
+
+    // 2) 开启音频推流后：sunshine.conf 显式写入 stream_audio = enabled
+    mgr.setStreamAudioEnabled(true)
+    expectEqual(mgr.streamAudioEnabled, true, "setStreamAudioEnabled(true) 后属性必须同步为 true")
+    if let confURL = try? mgr.prepareIsolatedConfiguration(),
+       let content = try? String(contentsOf: confURL, encoding: .utf8) {
+        expect(content.contains("stream_audio = enabled"), "开启音频后 sunshine.conf 必须包含 stream_audio = enabled")
+        expect(!content.contains("stream_audio = disabled"), "开启音频后 sunshine.conf 不应残留 stream_audio = disabled")
+    } else {
+        expect(false, "开启音频后 prepareIsolatedConfiguration 应成功")
+    }
+    mgr.setStreamAudioEnabled(false)
+
+    // 3) HTTP 闭环验证：POST /api/audio 鉴权、待命切换、wakeSession 同步、热保活变更重启与 GET /api/status 透传
+    let ctrl = OfficeCompanionController(
+        sunshineManager: mgr,
+        hostName: "AudioPlanB-Mac",
+        hardwareActionsEnabled: false
+    )
+    let token = "AUDP8821"
+    let port: UInt16 = 19473
+    let logFile = tmpDir.appendingPathComponent("audio-companion.log")
+    let server = OfficeCompanionServer(port: port, token: token, controller: ctrl, logFileURL: logFile)
+    _ = try? server.start()
+    defer { server.stop() }
+    usleep(120_000)
+
+    let reqURL: (String) -> URL = { path in
+        URL(string: "http://127.0.0.1:\(port)\(path)")!
+    }
+
+    let sem = DispatchSemaphore(value: 0)
+    Task {
+        _ = await ctrl.prepareSession(enableSunshine: false, standbyModeEnabled: true, preventSystemSleepInStandby: false)
+
+        // 3.1 无 Token 调用 POST /api/audio 必须返回 401
+        let unauthAudio = httpRequestSync(
+            url: reqURL("/api/audio"),
+            method: "POST",
+            token: nil,
+            body: Data("{\"streamAudio\":true}".utf8)
+        )
+        expectEqual(unauthAudio.status, 401, "未带 X-SC-Token 调用 POST /api/audio 必须返回 401")
+
+        // 3.2 待命空闲态切换 POST /api/audio(true) 返回 200 且无需重启 Sunshine
+        let standbyOn = httpRequestSync(
+            url: reqURL("/api/audio"),
+            method: "POST",
+            token: token,
+            body: Data("{\"streamAudio\":true}".utf8)
+        )
+        expectEqual(standbyOn.status, 200, "待命态 POST /api/audio 应返回 200")
+        if let dict = try? JSONSerialization.jsonObject(with: standbyOn.data) as? [String: Any] {
+            expectEqual(dict["streamAudioEnabled"] as? Bool, true, "待命态切换后 streamAudioEnabled 应为 true")
+            expectEqual(dict["sunshineRestarted"] as? Bool, false, "待命态未运行 Sunshine 时 sunshineRestarted 应为 false")
+        }
+
+        // GET /api/status 必须透传 streamAudioEnabled == true
+        let statusAfterStandbyOn = httpRequestSync(url: reqURL("/api/status"), method: "GET", token: token)
+        expectEqual(statusAfterStandbyOn.status, 200, "GET /api/status 应返回 200")
+        if let decoded = try? JSONDecoder().decode(CompanionStatusResponse.self, from: statusAfterStandbyOn.data) {
+            expectEqual(decoded.streamAudioEnabled, true, "GET /api/status 必须上报 streamAudioEnabled == true")
+        } else {
+            expect(false, "GET /api/status 应能正常解码 CompanionStatusResponse")
+        }
+
+        // 3.3 wakeSession 携带 streamAudio: false 启动 Sunshine -> 配置写 disabled 且 status 返回 false
+        let wakeOff = await ctrl.wakeSession(CompanionWakeRequest(preset: "landscape_1152", streamAudio: false))
+        expectEqual(wakeOff.status, 200, "wakeSession(streamAudio: false) 应返回 200")
+        expectEqual(wakeOff.body["streamAudioEnabled"] as? Bool, false, "wakeSession(streamAudio: false) 返回体应为 false")
+        if let content = try? String(contentsOf: mgr.configFileURL, encoding: .utf8) {
+            expect(content.contains("stream_audio = disabled"), "wakeSession(streamAudio: false) 启动时 sunshine.conf 必须为 disabled")
+        }
+
+        // 3.4 推流运行中调用 POST /api/audio(true) -> 重启 Sunshine 并写入 stream_audio = enabled
+        let liveOn = httpRequestSync(
+            url: reqURL("/api/audio"),
+            method: "POST",
+            token: token,
+            body: Data("{\"streamAudio\":true}".utf8)
+        )
+        expectEqual(liveOn.status, 200, "运行中 POST /api/audio(true) 应返回 200")
+        if let dict = try? JSONSerialization.jsonObject(with: liveOn.data) as? [String: Any] {
+            expectEqual(dict["streamAudioEnabled"] as? Bool, true, "运行中开启后 streamAudioEnabled 应为 true")
+            expectEqual(dict["sunshineRestarted"] as? Bool, true, "运行中变更音频开关必须重启 Sunshine")
+        }
+        if let content = try? String(contentsOf: mgr.configFileURL, encoding: .utf8) {
+            expect(content.contains("stream_audio = enabled"), "运行中开启后 sunshine.conf 必须刷新为 enabled")
+        }
+
+        // 3.5 无变化重复 POST /api/audio(true) -> 不触发无谓重启
+        let liveNoop = httpRequestSync(
+            url: reqURL("/api/audio"),
+            method: "POST",
+            token: token,
+            body: Data("{\"streamAudio\":true}".utf8)
+        )
+        expectEqual(liveNoop.status, 200, "重复设置相同音频开关应返回 200")
+        if let dict = try? JSONSerialization.jsonObject(with: liveNoop.data) as? [String: Any] {
+            expectEqual(dict["sunshineRestarted"] as? Bool, false, "开关未变化时绝不可无谓重启 Sunshine")
+        }
+
+        // 3.6 热保活已运行态：再次 wakeSession(streamAudio: false) -> 刷新配置并重启 Sunshine 回到 disabled
+        let wakeHotOff = await ctrl.wakeSession(CompanionWakeRequest(preset: "landscape_1152", streamAudio: false))
+        expectEqual(wakeHotOff.status, 200, "热保活重连携带 streamAudio: false 应返回 200")
+        expectEqual(wakeHotOff.body["streamAudioEnabled"] as? Bool, false, "热保活重连切回静音后 streamAudioEnabled 应为 false")
+        if let content = try? String(contentsOf: mgr.configFileURL, encoding: .utf8) {
+            expect(content.contains("stream_audio = disabled"), "热保活重连切回静音后 sunshine.conf 必须为 disabled")
+        }
+
+        // GET /api/status 再次核对 streamAudioEnabled == false
+        let statusFinal = httpRequestSync(url: reqURL("/api/status"), method: "GET", token: token)
+        if let decoded = try? JSONDecoder().decode(CompanionStatusResponse.self, from: statusFinal.data) {
+            expectEqual(decoded.streamAudioEnabled, false, "最终 GET /api/status 必须上报 streamAudioEnabled == false")
+        }
+
+        // 3.7 代次守卫（Bug 3）：过期 expectedGeneration 调用 applyAudioSync 必须返回 409 且不修改 streamAudioEnabled
+        let staleGen = ctrl.currentSessionGeneration() &+ 777
+        let staleAudioRes = await ctrl.applyAudioSync(enabled: true, expectedGeneration: staleGen)
+        expectEqual(staleAudioRes.status, 409, "过期代次调用 applyAudioSync 必须返回 HTTP 409")
+        expectEqual(staleAudioRes.body["error"] as? String, "stale_session", "过期代次错误码应为 stale_session")
+        expectEqual(staleAudioRes.body["sunshineRestarted"] as? Bool, false, "过期代次拒绝时不可重启 Sunshine")
+        expectEqual(mgr.streamAudioEnabled, false, "过期代次被拒后绝不可篡改 streamAudioEnabled")
+
+        _ = await ctrl.shutdownAndRestore(reason: .hostShutdown)
+
+        // 3.8 重启失败回滚与残余进程清理（Bug 1）：
+        // 当配置为 stream_audio = enabled 且存在阻断标记文件时，Mock Sunshine 故意不打印 Starting main loop 模拟重启卡死未就绪
+        let blockFlagFile = tmpDir.appendingPathComponent("block-audio-ready.flag")
+        try? Data("1".utf8).write(to: blockFlagFile)
+        let flakyBin = tmpDir.appendingPathComponent("mock-sunshine-audio-flaky.sh")
+        let flakyScript = """
+        #!/bin/sh
+        CONF_PATH="$2"
+        if grep -q "stream_audio = enabled" "$CONF_PATH" 2>/dev/null && [ -f "\(blockFlagFile.path)" ]; then
+          echo "Error: No screen capture permission"
+        else
+          echo "Info: Starting main loop"
+        fi
+        trap 'exit 0' TERM INT
+        while true; do sleep 0.1; done
+        """
+        try? Data(flakyScript.utf8).write(to: flakyBin)
+        try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: flakyBin.path)
+
+        let failMgr = SunshineManager(executablePath: flakyBin.path, configDirectoryURL: tmpDir.appendingPathComponent("conf-fail", isDirectory: true))
+        let failCtrl = OfficeCompanionController(sunshineManager: failMgr, hostName: "AudioFail-Mac", hardwareActionsEnabled: false)
+        failCtrl.audioRestartTimeoutSeconds = 0.35
+        _ = await failCtrl.prepareSession(enableSunshine: false, standbyModeEnabled: true, preventSystemSleepInStandby: false)
+
+        let wakeInit = await failCtrl.wakeSession(CompanionWakeRequest(preset: "landscape_1152", streamAudio: false))
+        expectEqual(wakeInit.status, 200, "初始静音模式启动 flaky Sunshine 应成功")
+        expect(failMgr.isRunning && !failMgr.streamAudioEnabled, "初始状态应为运行中且 streamAudioEnabled == false")
+
+        // 触发切到 enabled -> 重启未就绪返回 503 -> 必须回滚为 false 且停掉未就绪残余进程
+        let failSwitch = await failCtrl.applyAudioSync(enabled: true)
+        expectEqual(failSwitch.status, 503, "音频切换重启未就绪时 applyAudioSync 必须返回 HTTP 503")
+        expectEqual(failSwitch.body["error"] as? String, "sunshine_not_ready", "503 错误码必须为 sunshine_not_ready")
+        expectEqual(failSwitch.body["streamAudioEnabled"] as? Bool, false, "503 响应必须回传回滚后的旧值 false")
+        expectEqual(failMgr.streamAudioEnabled, false, "重启失败后 SunshineManager.streamAudioEnabled 必须精确回滚至 false")
+        expect(!failMgr.isRunning, "重启未就绪失败后必须主动 stop() 清理残余进程，防残留紫点")
+
+        // 故障解除后先拉起再重试 applyAudioSync(enabled: true)：因前面已回滚为 false，本次必须识别 changed == true 真正触发重启并生效
+        try? fm.removeItem(at: blockFlagFile)
+        let wakeRetry = await failCtrl.wakeSession(CompanionWakeRequest(preset: "landscape_1152", streamAudio: false))
+        expectEqual(wakeRetry.status, 200, "故障解除后重新 wakeSession 应成功")
+        let retrySwitch = await failCtrl.applyAudioSync(enabled: true)
+        expectEqual(retrySwitch.status, 200, "故障解除后重试 applyAudioSync(enabled: true) 应返回 200")
+        expectEqual(retrySwitch.body["sunshineRestarted"] as? Bool, true, "因为失败已回滚，二次重试必须触发真实重启而非误判无变化")
+        expectEqual(failMgr.streamAudioEnabled, true, "二次重试成功后 streamAudioEnabled 必须更新为 true")
+        if let content = try? String(contentsOf: failMgr.configFileURL, encoding: .utf8) {
+            expect(content.contains("stream_audio = enabled"), "二次重试成功后 sunshine.conf 必须包含 stream_audio = enabled")
+        }
+
+        _ = await failCtrl.shutdownAndRestore(reason: .hostShutdown)
+        sem.signal()
+    }
+    _ = sem.wait(timeout: .now() + 8.0)
+}
+
 // MARK: - 入口执行
 
 @main
@@ -2416,6 +2624,7 @@ struct HelperCoreTestsMain {
         testLockRaceGuardAndLogPersistence()
         testUnlockSerializationBoundedDDCAndUserActivityStateMachine()
         testLANEightBugFixesEndToEnd()
+        testAudioSyncControlPlanB()
 
         print("HelperCoreTests completed: \(totalAssertions - failedAssertions)/\(totalAssertions) assertions passed (failed: \(failedAssertions))")
         exit(failedAssertions == 0 ? 0 : 1)

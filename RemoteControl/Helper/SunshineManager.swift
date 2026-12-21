@@ -115,6 +115,7 @@ public final class SunshineManager {
     private var stderrRemainder = ""
     private var logFileBytesWritten: Int = 0
     private var logFileTruncatedNoticeWritten = false
+    private var _streamAudioEnabled = false
 
     public var onRunningStateChanged: ((Bool) -> Void)?
 
@@ -156,6 +157,20 @@ public final class SunshineManager {
     /// 当且仅当选用自定义无光标版 ScreenClipSunshine.app 时启用 capture_cursor = false
     public var supportsCursorSuppression: Bool {
         executablePath.contains("ScreenClipSunshine.app")
+    }
+
+    /// 是否允许 Sunshine 采集并推流 Mac 声音到手机（默认 false = 静音办公模式，写 stream_audio = disabled，零 Core Audio Tap 干扰）
+    public var streamAudioEnabled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _streamAudioEnabled
+    }
+
+    /// 线程安全更新 Sunshine 音频推流开关（下次启动或重启 Sunshine 时写入 sunshine.conf 生效）
+    public func setStreamAudioEnabled(_ enabled: Bool) {
+        lock.lock()
+        _streamAudioEnabled = enabled
+        lock.unlock()
     }
 
     public var isRunning: Bool {
@@ -241,11 +256,13 @@ public final class SunshineManager {
             try writeProtectedFile(Data(minimalAppsJSON.utf8), to: appsFileURL)
         }
 
+        let audioSetting = streamAudioEnabled ? "enabled" : "disabled"
         var confLines = [
             "sunshine_name = \(hostName)",
             "address_family = both",
             "min_log_level = info",
             "encoder = videotoolbox",
+            "stream_audio = \(audioSetting)",
             "credentials_file = \(credentialsURL.path)",
             "file_state = \(stateURL.path)",
             "pkey = \(pkeyURL.path)",

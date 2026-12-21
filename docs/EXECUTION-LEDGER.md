@@ -277,4 +277,38 @@
 - `L4（双包构建、严签、全量单测、现役 Mac 热更运行态自检与 iOS 真机装机）`：**`pass`**
 - `L5（真机端到端 8 项局域网场景实测）`：**`unverified`**（留待后续真实局域网使用中验证：极速重连、切微信 75 秒内秒回与超时自动锁屏、快速双击/拖拽、黑屏取消与首帧超时、冷熄屏首解）
 - `L6（7 天长期运行与每周续签观察）`：**`unverified`**
-- **Git 状态备忘**：两仓改动已全部落盘并部署到双端现役设备，暂未执行 `git commit` / `git push`（待用户确认是否一并提交推送）。
+- **Git 状态备忘**：两仓前序 8 项修复已提交并推送（主仓 `peake166/screenclip @ f8cb00b` 公开，两 Fork 仓已解绑旧上游并迁至个人私有仓 `peake166/screenclip-mobile @ d796dde` 与 `peake166/screenclip-sunshine @ d739198`）。
+
+---
+
+## 方案 B：可选「同步 Mac 声音到手机」开关与静音零干扰交付（`2026-12-21 14:26`）
+
+### 1. 需求背景与最小跨端闭环
+- 排查发现旧版虽然手机端写死静音（`playAudioOnPC = YES`），但 Mac 端隔离 `sunshine.conf` 未关闭 `stream_audio`，导致 Sunshine 仍创建 macOS Core Audio System Audio Tap 并编码 512kbps Opus，可能干扰本机蓝牙耳机/USB 音箱。按用户选择落地 **方案 B**（Sunshine 引擎仓零改动）：
+  1. **Mac 仓 `<workspace>/screenclip`（4 文件）**：
+     - `SunshineManager` 新增线程安全 `streamAudioEnabled`（默认 `false`），在隔离 `sunshine.conf` 显式写入 `stream_audio = disabled`（默认零 Core Audio Tap、零音频干扰）或 `stream_audio = enabled`；
+     - `OfficeCompanionServer` 扩展 `CompanionWakeRequest.streamAudio`、`CompanionStatusResponse.streamAudioEnabled`，并新增受 `X-SC-Token` 鉴权限流且仅持 `wakeTurn` 的 `POST /api/audio`（运行态变更自动重启 Sunshine 并带 47989 端口探测与 503 校验，无变更免重启）；
+     - `HelperCoreTests` 新增 `testAudioSyncControlPlanB()`（+25 断言，总计 **556/556** 全绿）。
+  2. **iOS 仓 `<workspace>/screenclip-mobile`（10 文件）**：
+     - `OfficePreferences.syncMacAudio` 默认 `false`（静音办公态走零 SDL 空回调），设置页与侧滑工具箱均新增「同步 Mac 声音 / 电脑声音」开关（工具箱支持防连点、无感热切重连与失败自动回滚）；
+     - 开启时 `playAudioOnPC = NO`（`localAudioPlayMode=0`），Mac 端 Sunshine 原生 `CATapMuted` 自动静音家里电脑扬声器防外放，并向手机推送 48kHz 立体声；
+     - `Connection.m` 新增 `setTemporaryAudioMutedForVoice:`（C11 原子标志 + `AudioDec` 线程安全清缓冲丢帧），`OfficeVoiceStreamer.swift` 录音前自动静音防回声，结束时先恢复 `.playback + .mixWithOthers` 再解除静音（`N1` 防路由切换爆音），退出/`deinit` 不误激活音频会话。
+
+### 2. `find-bugs` 深度审计与 3 项边缘问题根治（`2026-12-21 14:52`）
+- 按 `find-bugs` 五阶段流程对两仓全部 15 个改动文件做全量安全与状态机审计，检出并全部根治 3 项真实边缘缺陷：
+  1. **Bug 1（High · 切换声音 `503` 回滚防假 200 & 防僵死旧帧）**：Mac `applyAudioSync` 在重启 Sunshine 失败返 `503` 时立即回滚 `streamAudioEnabled` 至旧值并 `stop()` 清理未就绪进程（`HelperCoreTests` 增至 **572/572** 覆测回滚与二次重试）；iOS 精确区分 `409/404/401` 非破坏性轻提示与 `503`/超时等断流错误（交由 `officeHandleAudioSwitchFailureWithMessage:` 主动停旧流并弹中文「立即重试 / 返回首页」双钮窗）。
+  2. **Bug 2（Medium · 语音异常恢复 `.playback` & SDL 设备唤醒）**：iOS `OfficeVoiceStreamer` 新增 `didConfigureAudioSession` 确保 `setCategory` 后半途抛错也必恢复 `.playback + .mixWithOthers`；`Connection.m` 解除静音后在 `AudioDec` 线程一次性调用 `SDL_ResumeAudioStreamDevice(audioStream)` 防蓝牙路由切换滞留暂停哑声。
+  3. **Bug 3（Low · `/api/audio` 代次守卫 & 主线程快照）**：Mac `POST /api/audio` 抓取 `requestGen` 透传校验，代次不符返 `HTTP 409 (stale_session)`；iOS `OfficeHomeView` 在主线程快照 `syncMacAudio` 显式传入 `wakeSession`。
+
+### 3. 独立审核与双端部署实证
+- **独立审核（`independent-reviewer · 16968684-3fad-4755-8b6c-010cae15a1d7`）**：方案 B 全案 14 文件与 `find-bugs` 3 项修复增量均获 **`L1–L3 pass`（0 阻断、无新增建议）**。
+- **同版 L4 实证**：
+  - Mac `HelperCoreTests 572/572`（`-warnings-as-errors` 0 警告）、`RemoteControlTests 286/286`、默认公版 `./build.sh`（`PUBLIC_NO_HELPER_OK`、`PUBLIC_NO_SPEECH_PLIST_OK`）、远控版严签与 `--companion-self-check` 全绿，0 残留 Sunshine；
+  - 现役 `/Applications/截图助手.app` 已平滑热更，严签与在位 `GET /api/status` 全绿（默认 `streamAudioEnabled=False`）；
+  - iOS 无签名 Release `xcodebuild` `0 error / 0 warning` 并经 `./resign_usb.sh` 覆盖安装至 `iPhone 16`；双仓 diff 隐私扫描 `ALL_PRIVACY_HITS=0`。
+
+### 4. 当前分层四态裁决
+- `L1–L3（双仓源码、锁序并发、语音/串流防冲突、错误回滚与护旧红线）`：**`pass`**
+- `L4（双包构建、严签、全测 572/572、Mac 热更在位自检、iOS 真机装机与双仓推送）`：**`pass`**
+- `L5（真机端到端声音默认静音零干扰、开启后 Mac 自动静音+手机播声、语音输入静音防回声与蓝牙恢复）`：**`unverified`**
+- `L6（7 天长期运行与每周续签观察）`：**`unverified`**
