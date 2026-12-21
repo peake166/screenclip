@@ -383,6 +383,9 @@ public final class OfficeCompanionController {
     private var wakeWaiters: [CheckedContinuation<Void, Never>] = []
     private var screenObserverToken: NSObjectProtocol?
     private var displayLossTask: Task<Void, Never>?
+    private var sessionGeneration: UInt64 = 0
+    private var pendingLockTask: Task<Void, Never>? = nil
+    private var lockTransitionInFlight: Bool = false
 
     // 上层回调（供 IPCClient 向主进程回报）
     public var onInvokeHostAction: ((_ action: String, _ hotkeyId: String?) -> Bool)?
@@ -402,10 +405,21 @@ public final class OfficeCompanionController {
     public var sunshineReadyTCPPort: UInt16? = 47989
     /// 仅用于无硬件单测注入模拟解锁执行结果（接收明文密码并返回是否解锁成功；绝不记录密码）
     public var simulatedUnlockExecutor: ((_ password: String) -> Bool)? = nil
-    /// 仅用于单测观测「退出远程还原后自动锁屏并熄屏」回调（真实硬件模式下为 nil 并直接调用 SACLockScreenImmediate + pmset）
+    /// 仅用于单测观测「退出远程还原后自动锁屏」回调（真实硬件模式下直接调用 SACLockScreenImmediate 后回调）
     public var onLockAndSleepExecuted: (() -> Void)? = nil
     /// 仅用于无硬件单测注入 returnToStandby 的分辨率/DDC 还原结果（测试基线清理与失败保留负例）
     public var simulatedRestoreOutcome: ((_ restoreStatePath: String?) -> (resolutionOK: Bool, ddcOK: Bool))? = nil
+    /// 方案 A 还原后延迟锁屏时长（默认 1.2s，单测可按需缩短）
+    public var postRestoreLockDelayNanoseconds: UInt64 = 1_200_000_000
+    /// 异步锁屏生效轮询上限（默认 1.5s）
+    public var lockTransitionPollingTimeoutSeconds: TimeInterval = 1.5
+    /// 仅用于无硬件单测注入模拟锁屏执行（用于验证 lockTransitionInFlight 守卫与异步生效窗口）
+    public var simulatedLockExecutor: (() -> Void)? = nil
+
+    /// 暴露当前是否处于异步锁屏生效过渡窗口（供单测核验）
+    public var isLockTransitionInFlight: Bool {
+        stateLock.withLock { lockTransitionInFlight }
+    }
 
     /// 暴露当前是否持有已捕获的内存显示基线（供单测验证 resetCapturedBaseline）
     public var hasCapturedDisplayBaseline: Bool {
@@ -438,6 +452,28 @@ public final class OfficeCompanionController {
     deinit {
         removeScreenParametersObserver()
         displayLossTask?.cancel()
+        pendingLockTask?.cancel()
+    }
+
+    /// 统一锁屏判定：若正处于 SACLockScreenImmediate 异步生效过渡期，一律视为已锁屏，防止重连跳过 Face ID
+    public func isEffectivelyScreenLocked() -> Bool {
+        let inFlight = stateLock.withLock { lockTransitionInFlight }
+        if inFlight {
+            return true
+        }
+        return simulatedScreenLocked ?? (hardwareActionsEnabled ? LockAndPowerHelper.isScreenLocked() : false)
+    }
+
+    @discardableResult
+    private func cancelPendingLockAndBumpGeneration() -> UInt64 {
+        let (nextGen, oldTask) = stateLock.withLock { () -> (UInt64, Task<Void, Never>?) in
+            sessionGeneration &+= 1
+            let task = pendingLockTask
+            pendingLockTask = nil
+            return (sessionGeneration, task)
+        }
+        oldTask?.cancel()
+        return nextGen
     }
 
     public var isStandbyModeEnabled: Bool {
@@ -547,8 +583,8 @@ public final class OfficeCompanionController {
             if standbyModeEnabled && preventSystemSleepInStandby {
                 powerHelper.acquirePreventSystemSleep()
             }
-            LockAndPowerHelper.wakeDisplayIfNeeded()
-            powerHelper.acquirePreventDisplaySleep()
+            powerHelper.acquirePreventDisplaySleep(reason: "ScreenClipRemoteSessionActive")
+            powerHelper.acquireOrRefreshUserActivity(reason: "ScreenClipRemoteSessionActive")
 
             if currentOnlinePhysicalDisplayCount() == 0 {
                 _ = activateHeadlessVirtualFallbackIfNeeded(
@@ -624,13 +660,15 @@ public final class OfficeCompanionController {
         next?.resume()
     }
 
-    /// 手机一键唤醒秒连：锁屏检测(423) -> 唤亮与防息屏 -> 无物理屏自动挂起虚拟横屏 -> 快照基线 -> 预切目标分辨率 -> 按需启动 Sunshine 并等待就绪(<=4.5s)
+    /// 手机一键唤醒秒连：取消未触发的延迟锁屏 -> 锁屏检测(423) -> 唤亮与防息屏 -> 无物理屏自动挂起虚拟横屏 -> 快照基线 -> 预切目标分辨率(切后稳 700ms) -> 按需启动 Sunshine 并等待就绪(<=6.0s)
     public func wakeSession(_ req: CompanionWakeRequest = CompanionWakeRequest()) async -> (ok: Bool, status: Int, body: [String: Any]) {
         await acquireWakeTurn()
         defer { releaseWakeTurn() }
 
-        let isLocked = simulatedScreenLocked ?? (hardwareActionsEnabled ? LockAndPowerHelper.isScreenLocked() : false)
-        if isLocked {
+        // 先递增会话代次并取消尚未触发的 1.2s 延迟锁屏任务，防止重连后被旧断开任务反手锁屏
+        _ = cancelPendingLockAndBumpGeneration()
+
+        if isEffectivelyScreenLocked() {
             return (false, 423, [
                 "ok": false,
                 "error": HelperConstants.screenLockedErrorCode,
@@ -645,8 +683,8 @@ public final class OfficeCompanionController {
 
         let alreadyRunning = sunshineManager.isRunning
         if hardwareActionsEnabled {
-            LockAndPowerHelper.wakeDisplayIfNeeded()
-            powerHelper.acquirePreventDisplaySleep()
+            powerHelper.acquirePreventDisplaySleep(reason: "ScreenClipRemoteSessionActive")
+            powerHelper.acquireOrRefreshUserActivity(reason: "ScreenClipRemoteSessionActive")
         }
 
         let targetDims = resolveTargetDimensions(for: req)
@@ -669,6 +707,7 @@ public final class OfficeCompanionController {
 
         // 若请求携带了预设或自定义宽高，先预切好目标分辨率（在启动 Sunshine 之前完成，免去二次重协商）
         var appliedPresetName: String? = nil
+        var didSwitchPhysicalResolution = false
         if let rawPreset = req.preset?.trimmingCharacters(in: .whitespacesAndNewlines), !rawPreset.isEmpty {
             let resReq = CompanionResolutionRequest(preset: rawPreset, width: req.width, height: req.height)
             let resOutcome = await applyResolution(resReq)
@@ -676,6 +715,9 @@ public final class OfficeCompanionController {
                 return (false, resOutcome.status, resOutcome.body)
             }
             appliedPresetName = resOutcome.body["displayPreset"] as? String
+            if (resOutcome.body["switched"] as? Bool) == true && !isHeadlessVirtualActive && !portraitVirtualController.isActive {
+                didSwitchPhysicalResolution = true
+            }
         } else if let w = req.width, let h = req.height {
             let resReq = CompanionResolutionRequest(preset: "custom", width: w, height: h)
             let resOutcome = await applyResolution(resReq)
@@ -683,6 +725,14 @@ public final class OfficeCompanionController {
                 return (false, resOutcome.status, resOutcome.body)
             }
             appliedPresetName = resOutcome.body["displayPreset"] as? String
+            if (resOutcome.body["switched"] as? Bool) == true && !isHeadlessVirtualActive && !portraitVirtualController.isActive {
+                didSwitchPhysicalResolution = true
+            }
+        }
+
+        // 切完物理分辨率后留出 700ms 让 DisplayPort 重握手彻底稳定，避免 Sunshine 抢跑采集黑屏
+        if hardwareActionsEnabled && didSwitchPhysicalResolution && !alreadyRunning {
+            try? await Task.sleep(nanoseconds: 700_000_000)
         }
 
         var sunshineReady = alreadyRunning && sunshineManager.isReady
@@ -696,7 +746,7 @@ public final class OfficeCompanionController {
             }
             do {
                 sunshineReady = try await sunshineManager.startAndWaitUntilReady(
-                    timeoutSeconds: 4.5,
+                    timeoutSeconds: 6.0,
                     tcpPortToProbe: sunshineReadyTCPPort
                 )
             } catch {
@@ -737,9 +787,23 @@ public final class OfficeCompanionController {
 
     /// 断开回归零紫点待命：与 wakeSession 共享串行门控（防断开收尾与快速重连撞车），
     /// 彻底停 Sunshine（熄灭紫点）、销毁临时虚拟屏、还原物理分辨率与纯亮度 DDC、释放防息屏断言，保持 Helper 轻量待命在线；
-    /// 仅在物理分辨率与纯亮度 DDC 均成功还原（或无需物理还原）时清理磁盘基线文件并重置内存基线；任一还原失败时严守 GREEN_LOCK-1 保留基线文件。
+    /// 仅在物理分辨率与纯亮度 DDC 均成功还原（或无需物理还原）时清理磁盘基线文件并重置内存基线；任一还原失败时严守 GREEN_LOCK-1 保留基线文件；
+    /// 还原完成并释放 wakeTurn 后，按开关异步调度可取消的 1.2s 延迟锁屏任务（若 1.2s 内重连则直接取消；一旦触发则加 lockTransitionInFlight 守卫直至锁屏生效）。
     @discardableResult
     public func returnToStandby(triggerLockAndSleepIfEnabled: Bool = false) async -> (restoredResolution: Bool, sunshineStopped: Bool) {
+        let (result, shouldScheduleLock, lockGen) = await performReturnToStandbySerialized(
+            triggerLockAndSleepIfEnabled: triggerLockAndSleepIfEnabled
+        )
+        // 在释放 wakeTurn 之后再异步调度可取消的延迟锁屏，绝不阻塞 1.2s 内到达的新重连/状态查询
+        if shouldScheduleLock {
+            scheduleCancellablePostRestoreLock(generation: lockGen)
+        }
+        return result
+    }
+
+    private func performReturnToStandbySerialized(
+        triggerLockAndSleepIfEnabled: Bool
+    ) async -> (result: (restoredResolution: Bool, sunshineStopped: Bool), shouldScheduleLock: Bool, lockGeneration: UInt64) {
         await acquireWakeTurn()
         defer { releaseWakeTurn() }
 
@@ -751,13 +815,13 @@ public final class OfficeCompanionController {
             inputInjector.releaseAllPressedInputs()
         }
 
-        let shouldLockAndSleep = triggerLockAndSleepIfEnabled && stateLock.withLock { lockAndSleepOnDisconnect }
-        stateLock.withLock {
+        let (shouldLockAndSleep, lockGen) = stateLock.withLock { () -> (Bool, UInt64) in
             simulatedVirtualPortrait = false
             simulatedHeadlessVirtualActive = false
             ddcDimmed = false
             blackoutEnabled = false
             displayPreset = "original"
+            return (triggerLockAndSleepIfEnabled && lockAndSleepOnDisconnect, sessionGeneration)
         }
 
         // 无条件彻底终止托管 Sunshine，立即熄灭录屏紫点
@@ -770,10 +834,7 @@ public final class OfficeCompanionController {
                 clearRestoreBaselineAfterFullRestore()
             }
             onStatusChanged?()
-            if shouldLockAndSleep {
-                await triggerPostRestoreLockAndSleep()
-            }
-            return (outcome.resolutionOK, !sunshineManager.isRunning)
+            return ((outcome.resolutionOK, !sunshineManager.isRunning), shouldLockAndSleep, lockGen)
         }
 
         if portraitVirtualController.isActive {
@@ -791,10 +852,19 @@ public final class OfficeCompanionController {
             if hadSwitchedResolution {
                 try? await Task.sleep(nanoseconds: 500_000_000)
             }
+            // 若物理屏正处于熄屏态（例如异常中途熄屏），先唤亮并最多等 1.2s，再执行有界（<=3.5s）DDC 还原，防 19s I2C 卡死
+            let mainID = CGMainDisplayID()
+            if CGDisplayIsAsleep(mainID) != 0 {
+                _ = powerHelper.acquireOrRefreshUserActivity(reason: "ScreenClipRemoteRestoreWake")
+                let wakeDeadline = Date().addingTimeInterval(1.2)
+                while CGDisplayIsAsleep(mainID) != 0 && Date() < wakeDeadline {
+                    try? await Task.sleep(nanoseconds: 50_000_000)
+                }
+            }
             ddcController.invalidateCachedService()
             let savedOrigBright = ddcController.savedBrightnessSnapshot
             let ddcNeededRestore = ddcController.isDimmedState || (savedOrigBright != nil)
-            let restoredBright = ddcController.restoreOriginalBrightness()
+            let restoredBright = ddcController.restoreOriginalBrightness(maxDurationSeconds: 3.5)
             ddcRestoredOK = ddcNeededRestore ? restoredBright : true
             let refreshedBright = restoredBright
                 ? (ddcController.readBrightness()?.current ?? savedOrigBright)
@@ -807,25 +877,21 @@ public final class OfficeCompanionController {
         }
 
         // 当且仅当分辨率与纯亮度 DDC 均成功还原（或无需物理还原）时，删除磁盘基线文件并重置内存基线缓存；
-        // 任一还原失败时严守 GREEN_LOCK-1 保留 remote-restore-state.json 供异常兜底
+        // 任一还原失败（含熄屏 DDC 超时）时严守 GREEN_LOCK-1 保留 remote-restore-state.json 供异常兜底
         if resolutionRestoredOK && ddcRestoredOK {
             clearRestoreBaselineAfterFullRestore()
         }
 
-        // 仅释放防息屏断言；若用户开启了「待命期防系统休眠断网」，继续保持 PreventUserIdleSystemSleep
+        // 统一释放防息屏断言与持久 UserIsActive 断言；若用户开启了「待命期防系统休眠断网」，继续保持 PreventUserIdleSystemSleep
         powerHelper.releasePreventDisplaySleep()
+        powerHelper.releaseUserActivity()
         let keepSystemAwake = stateLock.withLock { standbyModeEnabled && preventSystemSleepInStandby }
         if keepSystemAwake {
             powerHelper.acquirePreventSystemSleep()
         }
 
         onStatusChanged?()
-
-        // 严格顺序：全部停流与分辨率/亮度回读还原完成后，延时 1.2s 让外接屏亮稳桌面，再仅锁屏交由系统自然息屏
-        if shouldLockAndSleep {
-            await triggerPostRestoreLockAndSleep()
-        }
-        return (resolutionRestoredOK, !sunshineManager.isRunning)
+        return ((resolutionRestoredOK, !sunshineManager.isRunning), shouldLockAndSleep, lockGen)
     }
 
     private func clearRestoreBaselineAfterFullRestore() {
@@ -839,15 +905,74 @@ public final class OfficeCompanionController {
         displayController.resetCapturedBaseline()
     }
 
-    private func triggerPostRestoreLockAndSleep() async {
+    /// 异步调度可取消的方案 A 延迟锁屏任务：
+    /// 1) 延时 1.2s 让外接屏切回 1920x1080 @120Hz 亮稳桌面，期间若有新 wake/unlock 到来则取消绝不反锁；
+    /// 2) 一旦决定锁屏，先置 lockTransitionInFlight = true，调用 SACLockScreenImmediate() 后每 50ms 轮询直至系统确认已锁屏或满 1.5s 再释放守卫。
+    private func scheduleCancellablePostRestoreLock(generation: UInt64) {
+        let oldTask = stateLock.withLock { () -> Task<Void, Never>? in
+            let prev = pendingLockTask
+            pendingLockTask = Task { [weak self] in
+                await self?.executeCancellablePostRestoreLock(generation: generation)
+            }
+            return prev
+        }
+        oldTask?.cancel()
+    }
+
+    private func executeCancellablePostRestoreLock(generation: UInt64) async {
+        let delayNs = postRestoreLockDelayNanoseconds
+        if delayNs > 0 {
+            do {
+                try await Task.sleep(nanoseconds: delayNs)
+            } catch {
+                return
+            }
+        }
+
+        let canStartLock = stateLock.withLock { () -> Bool in
+            guard !Task.isCancelled, self.sessionGeneration == generation else { return false }
+            self.lockTransitionInFlight = true
+            return true
+        }
+        guard canStartLock else { return }
+
+        defer {
+            stateLock.withLock {
+                self.lockTransitionInFlight = false
+                if self.sessionGeneration == generation {
+                    self.pendingLockTask = nil
+                }
+            }
+            self.onStatusChanged?()
+        }
+
+        if let simLock = simulatedLockExecutor {
+            simLock()
+            let pollDeadline = Date().addingTimeInterval(max(0.05, lockTransitionPollingTimeoutSeconds))
+            while (simulatedScreenLocked != true) && Date() < pollDeadline {
+                try? await Task.sleep(nanoseconds: 50_000_000)
+            }
+            onLockAndSleepExecuted?()
+            return
+        }
+
         if !hardwareActionsEnabled {
             onLockAndSleepExecuted?()
             return
         }
-        // 方案 A：还原完成后延时 1.2s 让外接屏（如 1920x1080 @120Hz）DP 握手彻底亮稳，再仅触发原生锁屏，交由 macOS 自然渐暗息屏
-        try? await Task.sleep(nanoseconds: 1_200_000_000)
+
         _ = LockAndPowerHelper.lockScreenImmediate()
+        let pollDeadline = Date().addingTimeInterval(max(0.2, lockTransitionPollingTimeoutSeconds))
+        while !LockAndPowerHelper.isScreenLocked() && Date() < pollDeadline {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
         onLockAndSleepExecuted?()
+    }
+
+    /// 供非待命模式退出（clientEnded）同步执行的方案 A 延迟锁屏
+    private func triggerPostRestoreLockAndSleep() async {
+        let gen = stateLock.withLock { self.sessionGeneration }
+        await executeCancellablePostRestoreLock(generation: gen)
     }
 
     // MARK: - 免 root AES-256-GCM 锁屏加密解锁（GET /api/unlock/challenge & POST /api/session/unlock）
@@ -912,10 +1037,33 @@ public final class OfficeCompanionController {
 
         defer { password = "" }
 
-        let currentlyLocked = simulatedScreenLocked ?? (hardwareActionsEnabled ? LockAndPowerHelper.isScreenLocked() : false)
+        // 与 returnToStandby / wakeSession 共享 wakeTurn 串行互斥，彻底杜绝解锁与在途断开还原对撞
+        await acquireWakeTurn()
+        defer { releaseWakeTurn() }
+
+        // 先取消任何尚未触发的延迟锁屏，避免解锁后被旧断开任务反锁
+        _ = cancelPendingLockAndBumpGeneration()
+
+        // 若正处于 SACLockScreenImmediate 异步生效过渡期，稍等其落定后再检查/解锁
+        let settleDeadline = Date().addingTimeInterval(1.5)
+        while stateLock.withLock({ lockTransitionInFlight }) && Date() < settleDeadline {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+
+        let currentlyLocked = isEffectivelyScreenLocked()
         if !currentlyLocked {
+            if hardwareActionsEnabled {
+                powerHelper.acquirePreventDisplaySleep(reason: "ScreenClipRemoteSessionActive")
+                powerHelper.acquireOrRefreshUserActivity(reason: "ScreenClipRemoteSessionActive")
+            }
             _ = unlockManager.recordUnlockOutcome(succeeded: true)
             return (true, 200, ["ok": true, "unlocked": true, "alreadyUnlocked": true], nil)
+        }
+
+        // 硬件解锁前先持久持留 PreventUserIdleDisplaySleep + UserIsActive，防止 WindowServer DMGrace 10s 到期把屏幕强行熄灭
+        if hardwareActionsEnabled {
+            powerHelper.acquirePreventDisplaySleep(reason: "ScreenClipRemoteUnlockWake")
+            powerHelper.acquireOrRefreshUserActivity(reason: "ScreenClipRemoteUnlockWake")
         }
 
         let unlocked: Bool
@@ -929,7 +1077,7 @@ public final class OfficeCompanionController {
             unlocked = await withCheckedContinuation { cont in
                 DispatchQueue.global(qos: .userInitiated).async {
                     var ephemeral = pwCopy
-                    let ok = LockAndPowerHelper.performHardwareScreenUnlock(password: ephemeral, maxWaitSeconds: 3.0)
+                    let ok = LockAndPowerHelper.performHardwareScreenUnlock(password: ephemeral, maxWaitSeconds: 2.2)
                     ephemeral = ""
                     cont.resume(returning: ok)
                 }
@@ -940,8 +1088,20 @@ public final class OfficeCompanionController {
 
         if unlocked {
             _ = unlockManager.recordUnlockOutcome(succeeded: true)
+            // 硬件模式解锁后等待 800ms 让 WindowServer 完整退出 loginwindow 并稳住物理屏，随后二次刷新持久 UserIsActive 彻底清除 DMGrace 倒计时
+            if hardwareActionsEnabled {
+                try? await Task.sleep(nanoseconds: 800_000_000)
+                powerHelper.acquirePreventDisplaySleep(reason: "ScreenClipRemoteSessionActive")
+                powerHelper.acquireOrRefreshUserActivity(reason: "ScreenClipRemoteSessionActive")
+            }
             onStatusChanged?()
             return (true, 200, ["ok": true, "unlocked": true, "alreadyUnlocked": false], nil)
+        }
+
+        // 解锁未成功且非活跃远控态时，及时释放临时防息屏与 UserIsActive 断言避免电源断言残留
+        if hardwareActionsEnabled && !sunshineManager.isRunning {
+            powerHelper.releasePreventDisplaySleep()
+            powerHelper.releaseUserActivity()
         }
 
         if let retryAfter = unlockManager.recordUnlockOutcome(succeeded: false) {
@@ -1160,7 +1320,7 @@ public final class OfficeCompanionController {
             (displayPreset, ddcDimmed, blackoutEnabled, currentBrightness, hostName, standbyModeEnabled)
         }
 
-        let isLocked = simulatedScreenLocked ?? (hardwareActionsEnabled ? LockAndPowerHelper.isScreenLocked() : false)
+        let isLocked = isEffectivelyScreenLocked()
         let unlockCap = AXIsProcessTrusted() || CGPreflightPostEventAccess()
         let ipv6 = CompanionNetworkHelper.detectPublicGlobalIPv6()
 
@@ -1933,6 +2093,9 @@ public final class OfficeCompanionController {
         removeScreenParametersObserver()
         displayLossTask?.cancel()
         displayLossTask = nil
+        if reason != .clientEnded {
+            _ = cancelPendingLockAndBumpGeneration()
+        }
 
         speechRecognizer.cancelActiveSession()
         if hardwareActionsEnabled {
@@ -1972,7 +2135,7 @@ public final class OfficeCompanionController {
             if currentOnlinePhysicalDisplayCount() > 0 {
                 ddcController.invalidateCachedService()
                 let savedOrigBright = ddcController.savedBrightnessSnapshot
-                let restoredBright = ddcController.restoreOriginalBrightness()
+                let restoredBright = ddcController.restoreOriginalBrightness(maxDurationSeconds: 3.5)
                 let refreshedBright = restoredBright ? (ddcController.readBrightness()?.current ?? savedOrigBright) : ddcController.readBrightness()?.current
                 stateLock.withLock {
                     if let refreshedBright {
@@ -1981,6 +2144,7 @@ public final class OfficeCompanionController {
                 }
             }
             powerHelper.releasePreventDisplaySleep()
+            powerHelper.releaseUserActivity()
             powerHelper.releasePreventSystemSleep()
             stateLock.withLock {
                 ddcDimmed = false
@@ -1990,6 +2154,7 @@ public final class OfficeCompanionController {
             onStatusChanged?()
         } else {
             powerHelper.releasePreventDisplaySleep()
+            powerHelper.releaseUserActivity()
             powerHelper.releasePreventSystemSleep()
         }
 
@@ -2513,6 +2678,21 @@ public final class OfficeCompanionServer {
             let dir = url.deletingLastPathComponent()
             try? fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+            // 重启新会话前保留前 1 份现场日志为 companion-prev.log（权限 0600），避免重启覆盖上一次排障现场
+            if fm.fileExists(atPath: url.path),
+               let attrs = try? fm.attributesOfItem(atPath: url.path),
+               let size = attrs[.size] as? NSNumber,
+               size.intValue > 0 {
+                let prevName = url.lastPathComponent == "companion-last.log"
+                    ? "companion-prev.log"
+                    : "\(url.deletingPathExtension().lastPathComponent)-prev.log"
+                let prevURL = dir.appendingPathComponent(prevName, isDirectory: false)
+                if fm.fileExists(atPath: prevURL.path) {
+                    try? fm.removeItem(at: prevURL)
+                }
+                try? fm.moveItem(at: url, to: prevURL)
+                try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: prevURL.path)
+            }
             _ = fm.createFile(atPath: url.path, contents: Data(), attributes: [.posixPermissions: 0o600])
             try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
             logBytesWritten = 0

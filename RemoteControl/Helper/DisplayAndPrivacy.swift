@@ -89,7 +89,10 @@ public final class Arm64DDCController {
 
     /// 探测并缓存支持 VCP 0x10 的外接屏 IOAVService。
     /// 若当前仅接 HDMI 诱骗器或显示器不支持 DDC，静默返回 nil。
-    private func resolveExternalAVServiceLocked() -> AnyObject? {
+    private func resolveExternalAVServiceLocked(deadline: Date? = nil) -> AnyObject? {
+        if let deadline, Date() >= deadline {
+            return nil
+        }
         if let cached = cachedService {
             return cached
         }
@@ -128,7 +131,10 @@ public final class Arm64DDCController {
 
         // 先试明确标记为 External 的服务，确认能真实读出 VCP 0x10 才认可（自动过滤诱骗器）
         for av in externalCandidates + fallbackCandidates {
-            if readVCPLocked(av, vcp: Self.brightnessVCP) != nil {
+            if let deadline, Date() >= deadline {
+                return nil
+            }
+            if readVCPLocked(av, vcp: Self.brightnessVCP, deadline: deadline) != nil {
                 cachedService = av
                 return av
             }
@@ -136,15 +142,33 @@ public final class Arm64DDCController {
         return nil
     }
 
-    private func sleepLocked(_ us: UInt32) {
-        if let customTransport {
-            customTransport.sleepMicroseconds(us)
+    private func sleepLocked(_ us: UInt32, deadline: Date? = nil) {
+        let effectiveUs: UInt32
+        if let deadline {
+            let remainingSec = deadline.timeIntervalSinceNow
+            if remainingSec <= 0 {
+                return
+            }
+            let remainingUs = UInt32(min(Double(us), remainingSec * 1_000_000.0))
+            if remainingUs == 0 {
+                return
+            }
+            effectiveUs = remainingUs
         } else {
-            usleep(us)
+            effectiveUs = us
+        }
+
+        if let customTransport {
+            customTransport.sleepMicroseconds(effectiveUs)
+        } else {
+            usleep(effectiveUs)
         }
     }
 
-    private func readVCPLocked(_ av: AnyObject, vcp: UInt8) -> (current: Int, max: Int)? {
+    private func readVCPLocked(_ av: AnyObject, vcp: UInt8, deadline: Date? = nil) -> (current: Int, max: Int)? {
+        if let deadline, Date() >= deadline {
+            return nil
+        }
         if let customTransport {
             return customTransport.readVCP(av, vcp)
         }
@@ -153,8 +177,14 @@ public final class Arm64DDCController {
         send[3] = 0x6E ^ 0x51 ^ send[0] ^ send[1] ^ send[2]
 
         for _ in 1...4 {
+            if let deadline, Date() >= deadline {
+                return nil
+            }
             let w = fnWrite(av, 0x37, 0x51, &send, UInt32(send.count))
-            usleep(40_000)
+            sleepLocked(40_000, deadline: deadline)
+            if let deadline, Date() >= deadline {
+                return nil
+            }
             var recv = [UInt8](repeating: 0, count: 12)
             let r = fnRead(av, 0x37, 0x00, &recv, UInt32(recv.count))
             if w == KERN_SUCCESS && r == KERN_SUCCESS && recv[2] == 0x02 && recv[3] == 0x00 && recv[4] == vcp {
@@ -162,14 +192,17 @@ public final class Arm64DDCController {
                 let curVal = (Int(recv[8]) << 8) | Int(recv[9])
                 return (curVal, maxVal)
             }
-            usleep(40_000)
+            sleepLocked(40_000, deadline: deadline)
         }
         return nil
     }
 
-    private func writeVCPLocked(_ av: AnyObject, vcp: UInt8, value: UInt16) -> Bool {
+    private func writeVCPLocked(_ av: AnyObject, vcp: UInt8, value: UInt16, deadline: Date? = nil) -> Bool {
         // 硬保护：绝不允许写入除纯亮度 VCP 0x10 以外的任何面板通道（保护对比度与 RGB 校色）
         guard vcp == Self.brightnessVCP else { return false }
+        if let deadline, Date() >= deadline {
+            return false
+        }
         if let customTransport {
             return customTransport.writeVCP(av, vcp, value)
         }
@@ -181,57 +214,88 @@ public final class Arm64DDCController {
 
         var ok = false
         for _ in 1...2 {
+            if let deadline, Date() >= deadline {
+                break
+            }
             let w = fnWrite(av, 0x37, 0x51, &send, UInt32(send.count))
             if w == KERN_SUCCESS { ok = true }
-            usleep(40_000)
+            sleepLocked(40_000, deadline: deadline)
         }
         return ok
     }
 
     /// DisplayPort 切分辨率重握手期（1–2s）有界退避发现并读取 VCP 0x10：
-    /// 最多尝试 6 次，每次失败清空 cachedService 并等待 300ms（覆盖 ~1.8–2.1s 链路重同步期）。
-    private func readBrightnessWithRetryLocked(maxAttempts: Int = Arm64DDCController.maxRediscoveryAttempts) -> (current: Int, max: Int)? {
+    /// 最多尝试 6 次，每次失败清空 cachedService 并等待 300ms；支持总时间预算 deadline 截断，绝不拖死线程。
+    private func readBrightnessWithRetryLocked(
+        maxAttempts: Int = Arm64DDCController.maxRediscoveryAttempts,
+        deadline: Date? = nil
+    ) -> (current: Int, max: Int)? {
         let attempts = max(1, maxAttempts)
         for attempt in 1...attempts {
-            if let av = resolveExternalAVServiceLocked(),
-               let reading = readVCPLocked(av, vcp: Self.brightnessVCP) {
+            if let deadline, Date() >= deadline {
+                return nil
+            }
+            if let av = resolveExternalAVServiceLocked(deadline: deadline),
+               let reading = readVCPLocked(av, vcp: Self.brightnessVCP, deadline: deadline) {
                 return reading
             }
             cachedService = nil
+            if let deadline, Date() >= deadline {
+                return nil
+            }
             if attempt < attempts {
-                sleepLocked(Self.rediscoveryWaitMicroseconds)
+                sleepLocked(Self.rediscoveryWaitMicroseconds, deadline: deadline)
             }
         }
         return nil
     }
 
-    /// 写入纯亮度 VCP 0x10 后强制等待 120ms 回读验证（允许 ±1 误差）；未生效时清空 cachedService 并退避重试最多 3 次
-    private func writeBrightnessVerifiedLocked(_ target: Int, maxAttempts: Int = Arm64DDCController.maxVerifyAttempts) -> Bool {
+    /// 写入纯亮度 VCP 0x10 后强制等待 120ms 回读验证（允许 ±1 误差）；未生效时清空 cachedService 并退避重试最多 3 次；支持总时间预算 deadline。
+    private func writeBrightnessVerifiedLocked(
+        _ target: Int,
+        maxAttempts: Int = Arm64DDCController.maxVerifyAttempts,
+        deadline: Date? = nil
+    ) -> Bool {
         let clamped = max(0, min(100, target))
         let attempts = max(1, maxAttempts)
 
         for attempt in 1...attempts {
-            guard let av = resolveExternalAVServiceLocked() else {
+            if let deadline, Date() >= deadline {
+                return false
+            }
+            guard let av = resolveExternalAVServiceLocked(deadline: deadline) else {
                 cachedService = nil
+                if let deadline, Date() >= deadline {
+                    return false
+                }
                 if attempt < attempts {
-                    sleepLocked(UInt32(attempt) * Self.verifyWaitMicroseconds)
+                    sleepLocked(UInt32(attempt) * Self.verifyWaitMicroseconds, deadline: deadline)
                 }
                 continue
             }
 
-            let wrote = writeVCPLocked(av, vcp: Self.brightnessVCP, value: UInt16(clamped))
-            sleepLocked(Self.verifyWaitMicroseconds)
+            let wrote = writeVCPLocked(av, vcp: Self.brightnessVCP, value: UInt16(clamped), deadline: deadline)
+            if let deadline, Date() >= deadline {
+                return false
+            }
+            sleepLocked(Self.verifyWaitMicroseconds, deadline: deadline)
+            if let deadline, Date() >= deadline {
+                return false
+            }
 
             if wrote,
-               let verified = readVCPLocked(av, vcp: Self.brightnessVCP),
+               let verified = readVCPLocked(av, vcp: Self.brightnessVCP, deadline: deadline),
                abs(verified.current - clamped) <= 1 {
                 return true
             }
 
             // 未通过回读验证：释放旧 IOAVService 缓存并按次退避重试
             cachedService = nil
+            if let deadline, Date() >= deadline {
+                return false
+            }
             if attempt < attempts {
-                sleepLocked(UInt32(attempt) * Self.verifyWaitMicroseconds)
+                sleepLocked(UInt32(attempt) * Self.verifyWaitMicroseconds, deadline: deadline)
             }
         }
         return false
@@ -351,15 +415,20 @@ public final class Arm64DDCController {
     }
 
     /// 仅将纯亮度（VCP 0x10）精确恢复到进入会话前的原始值并强制写后 120ms 回读验证（最多 3 次退避重试）。
-    /// 恢复前先带最多 6 次 × 300ms 重握手期退避发现活跃 IOAVService，避免切回原分辨率瞬间误判失败；
-    /// 仅当回读验证真正恢复（或 6 次均未发现支持 DDC 的外接屏）时才清空快照；写校验失败严格保留快照供重试。
+    /// 具备总时间预算 maxDurationSeconds（默认 3.5s）上限，防止熄屏态 I2C 阻塞拖死队列 19 秒；
+    /// 超过预算或写校验失败时立即返回 false 并严守 GREEN_LOCK-1 保留快照供兜底恢复。
     @discardableResult
-    public func restoreOriginalBrightness(overrideValue: Int? = nil) -> Bool {
+    public func restoreOriginalBrightness(
+        overrideValue: Int? = nil,
+        maxDurationSeconds: TimeInterval = 3.5
+    ) -> Bool {
         lock.lock()
         defer { lock.unlock() }
         guard didDimBrightness || didModifyBrightness || overrideValue != nil else {
             return true
         }
+
+        let deadline = Date().addingTimeInterval(max(0.05, maxDurationSeconds))
 
         let target: Int
         if let overrideValue {
@@ -367,8 +436,11 @@ public final class Arm64DDCController {
         } else if let saved = savedOriginalBrightness {
             target = saved
         } else {
-            // 无有效原亮度快照：若当前显示器已不支持 DDC 则安全清状态，否则不静默宣称恢复成功
-            if readBrightnessWithRetryLocked(maxAttempts: 2) == nil {
+            // 无有效原亮度快照：若未超时且确认当前显示器不支持 DDC 则安全清状态，超时或有 DDC 则不静默宣称成功
+            if readBrightnessWithRetryLocked(maxAttempts: 2, deadline: deadline) == nil {
+                if Date() >= deadline {
+                    return false
+                }
                 didDimBrightness = false
                 didModifyBrightness = false
                 savedOriginalBrightness = nil
@@ -378,15 +450,19 @@ public final class Arm64DDCController {
         }
 
         // 切回原分辨率后 DisplayPort 链路可能正处于 1–2s 重握手期：先通过有界重试等待活跃 IOAVService 就绪
-        guard readBrightnessWithRetryLocked() != nil else {
-            // 连续 6 次（~1.8s）均无支持 DDC 的外接屏（如外接屏已断开或不支持 DDC），安全清理状态返回 true
+        guard readBrightnessWithRetryLocked(deadline: deadline) != nil else {
+            // 若是因为熄屏/I2C 阻塞耗尽总时间预算而退出，绝不清空快照也绝不虚报 true（严守 GREEN_LOCK-1）
+            if Date() >= deadline {
+                return false
+            }
+            // 预算内连续 6 次均无支持 DDC 的外接屏（如外接屏已断开或不支持 DDC），安全清理状态返回 true
             didDimBrightness = false
             didModifyBrightness = false
             savedOriginalBrightness = nil
             return true
         }
 
-        let verified = writeBrightnessVerifiedLocked(target)
+        let verified = writeBrightnessVerifiedLocked(target, deadline: deadline)
         if verified {
             didDimBrightness = false
             didModifyBrightness = false
@@ -922,17 +998,36 @@ public final class HeadlessVirtualDisplayController {
     }
 }
 
-// MARK: - 4. LockAndPowerHelper（锁屏检测 + 唤亮 + 硬件锁屏解锁 + 锁屏熄屏 + 电源断言）
+// MARK: - 4. LockAndPowerHelper（锁屏检测 + 持久 UserIsActive 唤亮 + 硬件锁屏解锁 + 锁屏 + 电源断言）
+
+public struct PowerAssertionBackend {
+    public let declareUserActivity: (_ reason: String) -> IOPMAssertionID?
+    public let releaseAssertion: (_ id: IOPMAssertionID) -> Void
+
+    public init(
+        declareUserActivity: @escaping (_ reason: String) -> IOPMAssertionID?,
+        releaseAssertion: @escaping (_ id: IOPMAssertionID) -> Void
+    ) {
+        self.declareUserActivity = declareUserActivity
+        self.releaseAssertion = releaseAssertion
+    }
+}
 
 public final class LockAndPowerHelper {
     private var preventDisplaySleepAssertionID: IOPMAssertionID = 0
     private var preventSystemSleepAssertionID: IOPMAssertionID = 0
+    private var userActivityAssertionID: IOPMAssertionID = 0
+    private var userActivityRefreshCounter: Int = 0
+    private let backend: PowerAssertionBackend?
     private let lock = NSLock()
 
-    public init() {}
+    public init(backend: PowerAssertionBackend? = nil) {
+        self.backend = backend
+    }
 
     deinit {
         releasePreventDisplaySleep()
+        releaseUserActivity()
         releasePreventSystemSleep()
     }
 
@@ -940,6 +1035,24 @@ public final class LockAndPowerHelper {
         lock.lock()
         defer { lock.unlock() }
         return preventSystemSleepAssertionID != 0
+    }
+
+    public var isHoldingPreventDisplaySleep: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return preventDisplaySleepAssertionID != 0
+    }
+
+    public var isHoldingUserActivity: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return userActivityAssertionID != 0
+    }
+
+    public var userActivityRefreshCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return userActivityRefreshCounter
     }
 
     /// 检测 macOS 当前是否已锁屏（CGSSessionScreenIsLocked == 1）
@@ -956,7 +1069,7 @@ public final class LockAndPowerHelper {
         return false
     }
 
-    /// 声明用户活动以唤亮处于熄屏状态的外接显示器（探针 2 已实测合盖绝不点亮内屏）
+    /// 兼容入口：声明用户活动以唤亮处于熄屏状态的外接显示器（合盖绝不点亮内屏）
     @discardableResult
     public static func wakeDisplayIfNeeded(reason: String = "ScreenClipRemoteWake") -> Bool {
         var assertionID: IOPMAssertionID = 0
@@ -966,6 +1079,54 @@ public final class LockAndPowerHelper {
             return true
         }
         return false
+    }
+
+    /// 持久声明/刷新 UserIsActive 断言（先建新断言再释旧断言，绝不 0ms 立即释放，彻底清除 WindowServer DMGrace 10s 熄屏倒计时）
+    @discardableResult
+    public func acquireOrRefreshUserActivity(reason: String = "ScreenClipRemoteSessionActive") -> Bool {
+        let newID: IOPMAssertionID?
+        if let backend {
+            newID = backend.declareUserActivity(reason)
+        } else {
+            var aid: IOPMAssertionID = 0
+            let ret = IOPMAssertionDeclareUserActivity(reason as CFString, kIOPMUserActiveLocal, &aid)
+            newID = (ret == kIOReturnSuccess && aid != 0) ? aid : nil
+        }
+
+        guard let validNewID = newID, validNewID != 0 else {
+            return false
+        }
+
+        let previousID: IOPMAssertionID
+        lock.lock()
+        previousID = userActivityAssertionID
+        userActivityAssertionID = validNewID
+        userActivityRefreshCounter += 1
+        lock.unlock()
+
+        if previousID != 0 && previousID != validNewID {
+            if let backend {
+                backend.releaseAssertion(previousID)
+            } else {
+                IOPMAssertionRelease(previousID)
+            }
+        }
+        return true
+    }
+
+    /// 释放持久 UserIsActive 断言（远控断开归位时与 PreventUserIdleDisplaySleep 一并释放）
+    public func releaseUserActivity() {
+        lock.lock()
+        let aid = userActivityAssertionID
+        userActivityAssertionID = 0
+        lock.unlock()
+        if aid != 0 {
+            if let backend {
+                backend.releaseAssertion(aid)
+            } else {
+                IOPMAssertionRelease(aid)
+            }
+        }
     }
 
     /// 申请 PreventUserIdleDisplaySleep 电源断言，避免远控期间显示器自动熄屏触发锁屏
@@ -1048,15 +1209,47 @@ public final class LockAndPowerHelper {
         }
     }
 
-    /// 免 root 硬件 CGEvent 锁屏解锁引擎（已实机验证 2.1s 稳定解锁）：
-    /// wakeDisplay -> 鼠标微移 -> 单次纯 ShiftLeft 唤醒聚焦密码框（严禁发 Escape！）-> 400ms -> 逐键硬件 CGEvent -> Return -> 250ms 轮询上限 3.0s
-    public static func performHardwareScreenUnlock(password: String, maxWaitSeconds: TimeInterval = 3.0) -> Bool {
+    /// 免 root 硬件 CGEvent 锁屏解锁引擎（根治熄屏首解黑屏空窗）：
+    /// 1) 若处于熄屏态先轮询等待 CGDisplayIsAsleep == 0（每 50ms，最长 2.5s），亮屏后再等 600ms 让 loginwindow 稳住输入焦点；
+    /// 2) 鼠标微移 + 单次纯 ShiftLeft 唤醒聚焦密码框（严禁发 Escape！）+ 400ms + 硬件 CGEvent 逐键 + Return + 轮询最长 2.2s；
+    /// 3) 若从冷熄屏唤醒且首轮未解开，自动执行 1 次内部重试（450ms 聚焦 + 2.2s 轮询），确保首击必通。
+    public static func performHardwareScreenUnlock(password: String, maxWaitSeconds: TimeInterval = 2.2) -> Bool {
         guard let strokes = KeyCodeMapper.mapString(password), !strokes.isEmpty else {
             return false
         }
 
-        wakeDisplayIfNeeded(reason: "ScreenClipRemoteUnlockWake")
+        let mainDisplay = CGMainDisplayID()
+        let initiallyAsleep = (CGDisplayIsAsleep(mainDisplay) != 0)
+        waitForDisplayAwake(displayID: mainDisplay, maxWaitSeconds: 2.5)
+        usleep(initiallyAsleep ? 600_000 : 300_000)
 
+        let pollBudget = max(0.5, maxWaitSeconds)
+        if attemptHardwareUnlockPass(strokes: strokes, focusWaitMicroseconds: 400_000, pollMaxSeconds: pollBudget) {
+            return true
+        }
+
+        // 若从冷熄屏唤醒且首轮未解开（loginwindow 尚在淡入），自动执行 1 次内部重试，无需手机端报错重来
+        if initiallyAsleep && isScreenLocked() {
+            waitForDisplayAwake(displayID: mainDisplay, maxWaitSeconds: 1.0)
+            if attemptHardwareUnlockPass(strokes: strokes, focusWaitMicroseconds: 450_000, pollMaxSeconds: pollBudget) {
+                return true
+            }
+        }
+        return !isScreenLocked()
+    }
+
+    private static func waitForDisplayAwake(displayID: CGDirectDisplayID, maxWaitSeconds: TimeInterval) {
+        let deadline = Date().addingTimeInterval(max(0.1, maxWaitSeconds))
+        while CGDisplayIsAsleep(displayID) != 0 && Date() < deadline {
+            usleep(50_000)
+        }
+    }
+
+    private static func attemptHardwareUnlockPass(
+        strokes: [KeyStrokeSpec],
+        focusWaitMicroseconds: UInt32,
+        pollMaxSeconds: TimeInterval
+    ) -> Bool {
         let src = CGEventSource(stateID: .hidSystemState) ?? CGEventSource(stateID: .combinedSessionState)
         src?.localEventsSuppressionInterval = 0.0
 
@@ -1077,7 +1270,7 @@ public final class LockAndPowerHelper {
         usleep(18_000)
         postHardwareKey(keyCode: KeyCodeMapper.keyCodeShiftLeft, flags: [], keyDown: false, source: src)
 
-        usleep(400_000)
+        usleep(focusWaitMicroseconds)
 
         for stroke in strokes {
             if stroke.needsShift {
@@ -1101,7 +1294,7 @@ public final class LockAndPowerHelper {
         usleep(20_000)
         postHardwareKey(keyCode: KeyCodeMapper.keyCodeReturn, flags: [], keyDown: false, source: src)
 
-        let deadline = Date().addingTimeInterval(max(0.5, maxWaitSeconds))
+        let deadline = Date().addingTimeInterval(pollMaxSeconds)
         var locked = isScreenLocked()
         while locked && Date() < deadline {
             usleep(250_000)

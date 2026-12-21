@@ -491,7 +491,7 @@ public final class RemoteControlCoordinator: NSObject {
         lastAccessibilityGranted = nil
         lastStandbyModeEnabled = asLightweightStandby || config.lightweightStandbyEnabled
         lastHeadlessVirtualActive = false
-        tripleEscMonitor.start()
+        syncEmergencyExitMonitorState()
         if openPanel {
             presentControlPanel()
         }
@@ -865,19 +865,54 @@ public final class RemoteControlCoordinator: NSObject {
         refreshUIState()
     }
 
+    // MARK: - 紧急退出监听门控（零紫点待命空闲态彻底停用，活跃远控态自动启用）
+
+    /// 纯可测判定：仅在活跃远控态（Sunshine 运行 / 虚拟横屏激活 / 非待命直连模式 / 存在未还原显示基线）时启用 Esc×3 与 ⌃⌥⌘Esc 监听；
+    /// 零紫点待命空闲态或已停止态返回 false，彻底避免日常办公按 Esc 弹窗或误杀待命 Helper。
+    nonisolated public static func shouldArmEmergencyExit(
+        helperRunning: Bool,
+        standbyModeEnabled: Bool,
+        sunshineRunning: Bool,
+        headlessVirtualActive: Bool,
+        hasPendingRestoreBaseline: Bool
+    ) -> Bool {
+        guard helperRunning else { return false }
+        return sunshineRunning || headlessVirtualActive || !standbyModeEnabled || hasPendingRestoreBaseline
+    }
+
+    private var shouldArmEmergencyExitMonitor: Bool {
+        Self.shouldArmEmergencyExit(
+            helperRunning: helperProcess != nil,
+            standbyModeEnabled: lastStandbyModeEnabled,
+            sunshineRunning: lastSunshineRunning,
+            headlessVirtualActive: lastHeadlessVirtualActive,
+            hasPendingRestoreBaseline: restoreStore.load() != nil
+        )
+    }
+
+    private func syncEmergencyExitMonitorState() {
+        if shouldArmEmergencyExitMonitor {
+            tripleEscMonitor.start()
+        } else {
+            tripleEscMonitor.stop()
+        }
+    }
+
     // MARK: - 内部辅助方法
 
     private func wireCallbacks() {
         tripleEscMonitor.onTripleEscape = { [weak self] in
-            self?.emergencyStopAndRestore(notifyMessage: "检测到连按 3 次 Esc · 已退出远控并还原显示")
+            guard let self, self.shouldArmEmergencyExitMonitor else { return }
+            self.emergencyStopAndRestore(notifyMessage: "检测到连按 3 次 Esc · 已退出远控并还原显示")
         }
 
         tripleEscMonitor.onEmergencyHotkey = { [weak self] in
-            self?.emergencyStopAndRestore(notifyMessage: "检测到 ⌃⌥⌘Esc · 已退出远控并还原显示")
+            guard let self, self.shouldArmEmergencyExitMonitor else { return }
+            self.emergencyStopAndRestore(notifyMessage: "检测到 ⌃⌥⌘Esc · 已退出远控并还原显示")
         }
 
         tripleEscMonitor.onEscapeProgress = { [weak self] count in
-            guard let self else { return }
+            guard let self, self.shouldArmEmergencyExitMonitor else { return }
             let remaining = max(1, 3 - count)
             self.onShowToast?("已按 Esc (\(count)/3) · 2 秒内再连按 \(remaining) 次停止远控并还原显示")
         }
@@ -1071,6 +1106,7 @@ public final class RemoteControlCoordinator: NSObject {
         let hasActiveState = running || restoreStore.load() != nil
         emergencyStopItem?.isEnabled = hasActiveState
 
+        syncEmergencyExitMonitorState()
         panelWindow?.apply(state: buildPanelViewState())
     }
 

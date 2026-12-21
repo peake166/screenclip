@@ -685,6 +685,68 @@ private func testStandbyConfigArgsAndPanelStates() {
     )
     panel.apply(state: headlessState)
     panel.orderOut(nil)
+
+    // 5) 零紫点待命空闲态停用 Esc×3 监听、活跃远控态自动启用监听的纯判定矩阵
+    expect(
+        !RemoteControlCoordinator.shouldArmEmergencyExit(
+            helperRunning: false,
+            standbyModeEnabled: false,
+            sunshineRunning: false,
+            headlessVirtualActive: false,
+            hasPendingRestoreBaseline: true
+        ),
+        "Helper 未运行时不应启用 Esc×3 监听"
+    )
+    expect(
+        !RemoteControlCoordinator.shouldArmEmergencyExit(
+            helperRunning: true,
+            standbyModeEnabled: true,
+            sunshineRunning: false,
+            headlessVirtualActive: false,
+            hasPendingRestoreBaseline: false
+        ),
+        "零紫点待命空闲态（无串流、无虚拟屏、无未还原基线）必须停用 Esc×3 监听，杜绝日常办公按 Esc 弹窗"
+    )
+    expect(
+        RemoteControlCoordinator.shouldArmEmergencyExit(
+            helperRunning: true,
+            standbyModeEnabled: true,
+            sunshineRunning: true,
+            headlessVirtualActive: false,
+            hasPendingRestoreBaseline: false
+        ),
+        "待命被手机唤醒（sunshineRunning=true）时必须立即启用 Esc×3 监听"
+    )
+    expect(
+        RemoteControlCoordinator.shouldArmEmergencyExit(
+            helperRunning: true,
+            standbyModeEnabled: true,
+            sunshineRunning: false,
+            headlessVirtualActive: true,
+            hasPendingRestoreBaseline: false
+        ),
+        "无头虚拟横屏激活时必须立即启用 Esc×3 监听"
+    )
+    expect(
+        RemoteControlCoordinator.shouldArmEmergencyExit(
+            helperRunning: true,
+            standbyModeEnabled: true,
+            sunshineRunning: false,
+            headlessVirtualActive: false,
+            hasPendingRestoreBaseline: true
+        ),
+        "存在尚未还原的显示/亮度基线时必须启用 Esc×3 监听守住 GREEN_LOCK-1"
+    )
+    expect(
+        RemoteControlCoordinator.shouldArmEmergencyExit(
+            helperRunning: true,
+            standbyModeEnabled: false,
+            sunshineRunning: false,
+            headlessVirtualActive: false,
+            hasPendingRestoreBaseline: false
+        ),
+        "非待命直连模式必须启用 Esc×3 监听"
+    )
 }
 
 // MARK: - 测试入口

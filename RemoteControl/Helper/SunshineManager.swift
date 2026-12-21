@@ -87,10 +87,20 @@ public final class SunshineManager {
             .appendingPathComponent("sunshine", isDirectory: true)
     }
 
+    public static var defaultLogFileURL: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
+        return base
+            .appendingPathComponent("ScreenClip", isDirectory: true)
+            .appendingPathComponent("sunshine-last.log", isDirectory: false)
+    }
+
     public let executablePath: String
     public let configDirectoryURL: URL
     public let hostName: String
+    public let logFileURL: URL?
     private static let maxBufferedLogLines = 64
+    private static let maxLogFileBytes = 128 * 1024 // 单次 Sunshine 日志硬上限 128 KB
 
     private let lock = NSLock()
     private var process: Process?
@@ -103,17 +113,27 @@ public final class SunshineManager {
     private var logRingBuffer: [String] = []
     private var stdoutRemainder = ""
     private var stderrRemainder = ""
+    private var logFileBytesWritten: Int = 0
+    private var logFileTruncatedNoticeWritten = false
 
     public var onRunningStateChanged: ((Bool) -> Void)?
 
     public init(
         executablePath: String = SunshineManager.resolvePreferredExecutablePath(),
         configDirectoryURL: URL = SunshineManager.defaultConfigDirectoryURL,
-        hostName: String = HelperConstants.defaultHostName
+        hostName: String = HelperConstants.defaultHostName,
+        logFileURL: URL? = nil
     ) {
         self.executablePath = executablePath
         self.configDirectoryURL = configDirectoryURL
         self.hostName = hostName
+        if let explicitLogURL = logFileURL {
+            self.logFileURL = explicitLogURL
+        } else if configDirectoryURL.standardizedFileURL == SunshineManager.defaultConfigDirectoryURL.standardizedFileURL {
+            self.logFileURL = SunshineManager.defaultLogFileURL
+        } else {
+            self.logFileURL = configDirectoryURL.appendingPathComponent("sunshine-last.log", isDirectory: false)
+        }
     }
 
     deinit {
@@ -341,6 +361,7 @@ public final class SunshineManager {
         self.logRingBuffer.removeAll(keepingCapacity: true)
         self.stdoutRemainder = ""
         self.stderrRemainder = ""
+        self.resetLogFileLocked()
         lock.unlock()
 
         // 持续按行读取 stdout / stderr 并缓存最近 64 行，实时识别就绪态与录屏权限缺失
@@ -547,7 +568,8 @@ public final class SunshineManager {
             let elapsed = Date().timeIntervalSince(startedAt)
             if let port = tcpPortToProbe {
                 let tcpUp = Self.probeLocalTCPPortReachable(port: port, timeoutSeconds: 0.15)
-                if (isReady && tcpUp) || (elapsed >= 0.8 && !screenCapturePermissionMissing && tcpUp) {
+                // 优先等待 isReady && tcpUp；兜底放行门槛收紧至 2.5s，避免在 Sunshine 编码探针半途放行导致客户端黑屏
+                if (isReady && tcpUp) || (elapsed >= 2.5 && !screenCapturePermissionMissing && tcpUp) {
                     return true
                 }
             } else {
@@ -625,6 +647,7 @@ public final class SunshineManager {
         if logRingBuffer.count > Self.maxBufferedLogLines {
             logRingBuffer.removeFirst(logRingBuffer.count - Self.maxBufferedLogLines)
         }
+        appendLineToLogFileLocked(trimmed)
 
         let lower = trimmed.lowercased()
         var changed = false
@@ -643,6 +666,46 @@ public final class SunshineManager {
             }
         }
         return changed
+    }
+
+    private func resetLogFileLocked() {
+        logFileBytesWritten = 0
+        logFileTruncatedNoticeWritten = false
+        guard let url = logFileURL else { return }
+        let fm = FileManager.default
+        let dir = url.deletingLastPathComponent()
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+        _ = fm.createFile(atPath: url.path, contents: Data(), attributes: [.posixPermissions: 0o600])
+        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+
+    private func appendLineToLogFileLocked(_ line: String) {
+        guard let url = logFileURL else { return }
+        let lineData = Data("\(line)\n".utf8)
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: url.path) {
+            resetLogFileLocked()
+        }
+        if logFileBytesWritten + lineData.count > Self.maxLogFileBytes {
+            if !logFileTruncatedNoticeWritten {
+                logFileTruncatedNoticeWritten = true
+                let notice = Data("[LOG_TRUNCATED limitBytes=\(Self.maxLogFileBytes)]\n".utf8)
+                if let fh = try? FileHandle(forWritingTo: url) {
+                    defer { try? fh.close() }
+                    _ = try? fh.seekToEnd()
+                    try? fh.write(contentsOf: notice)
+                }
+            }
+            return
+        }
+        if let fh = try? FileHandle(forWritingTo: url) {
+            defer { try? fh.close() }
+            _ = try? fh.seekToEnd()
+            try? fh.write(contentsOf: lineData)
+            logFileBytesWritten += lineData.count
+        }
+        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
 
     private func writeProtectedFile(_ data: Data, to url: URL) throws {

@@ -216,4 +216,29 @@
 - `L6 7 天长期运行与每周 USB 续签观察`：**`unverified`**
 - **外部边界与清理核实**：
   - 早期系统级探针残余（`/Library/LaunchDaemons/com.local.screenclip.unlock-probe.daemon.plist` 等 5 项）已由用户执行卸载并经总控核实 `100%` 清空；
-  - `/Applications/截图助手.app`（`Dec 5 22:01:50 2026`）、`/Applications/Sunshine.app`（`Sep 15 07:46:59 2026`）与 `<workspace>/personal-agents`（`33fbe04`）全程原封未动；三仓尚未 `commit / push`，正待用户明确逐项授权（本地提交、远端推送、替换正式版 App）。
+  - `/Applications/截图助手.app`（原版 `Dec 5 22:01:50 2026` 已备份至 `dist/backup-截图助手-20261205.app`）、`/Applications/Sunshine.app`（`Sep 15 07:46:59 2026`）与 `<workspace>/personal-agents`（`33fbe04`）边界清晰；主仓已以单条无历史污染提交 `5fc849b` 推至 `peake166/screenclip`，两 Fork 仓仅本地提交（`screenclip-mobile @ bfb4a68`、`screenclip-sunshine @ 08674ec`）未推上游。
+
+---
+
+## 局域网稳定性与复发黑屏根治收口（`2026-12-21 10:07`）
+
+### 1. 复发根因独立复核与三仓根治改动
+- **独立复核（`independent-reviewer · 16968684-3fad-4755-8b6c-010cae15a1d7`）**：基于 `2026-12-21 08:39–08:47` 一手 `companion-last.log`、`sunshine-last.log` 与 `pmset -g log`，推翻“Sunshine `dummy_img()` 死锁”旧假设，坐实三段连锁根因并同步修复：
+  1. **Mac 仓 `<workspace>/screenclip`**（执行会话 `c90fd244-5752-47e9-81fb-54e2b5233da1`）：
+     - 零紫点待命空闲态停用 `Esc×3` 监听（仅活跃远控态启用，消除日常按 `Esc` 弹窗与误杀待命 Helper）；
+     - 方案 A 延迟 `1.2s` 锁屏改为可取消代数守卫 + 异步 `SACLockScreenImmediate` `lockTransitionInFlight` 生效守卫（杜绝快速重连跳过 Face ID）；
+     - 熄屏首解改为先持 `PreventUserIdleDisplaySleep` + 持久 `UserIsActive`（不再 0ms 释放，防 10s `DMGrace` 远控中途熄屏）+ 轮询 `CGDisplayIsAsleep == 0` 后稳屏 `600ms` 再输入密码（冷熄屏必要时内部重试 1 次，严禁 `Escape`）+ 与 `wakeTurn` 串行；
+     - 断开 DDC 还原设 `3.5s` 总预算（防熄屏 19s 卡死，失败仍严守 `GREEN_LOCK-1` 保留 `remote-restore-state.json`）；新增 `sunshine-last.log`（`0600`, `128 KB`）落盘与 `companion-prev.log` 轮转。
+  2. **iOS 仓 `<workspace>/screenclip-mobile`**（执行会话 `8dee95da-a01c-40f9-b72c-439e192340bd`）：
+     - 根治 `Connection.m` `ArDecodeAndPlaySample` 无界音频循环（注册 `ArStop` + 20ms 封顶）与办公默认静音模式改走零 SDL 空音频通道（`audio=null`，根除 `initLock` 停流死锁与语音会话冲突）；
+     - 新增 `Connection` 代次隔离、`initLock` 守卫全局回调与 `StreamManager` `_stopped` 取消守卫；
+     - 去除 `wakeSession` 静默吞错硬连、`/launch` 超时收紧至 `15s`、`wakeSessionClient` 扩至 `14s/16s`、新增 15 秒首帧看门狗弹窗直接输出 `Connection.diagnosticSummary`。
+  3. **Sunshine 仓 `<workspace>/screenclip-sunshine`**（执行会话 `a8e46d9d-39f5-4feb-94b3-777180642458`）：
+     - `src/platform/macos/display.mm` & `av_video.{h,m}` 为 `dummy_img()` 增加 `3s` 有限超时与 `@synchronized(self)` / `_sessionLock` 双锁防死锁安全清理，并持久化签名重编 `dist/ScreenClipSunshine.app`。
+
+### 2. 当前分层四态裁决（按用户授权同步提交、推送并更新正式版 App）
+- `L1 静态代码质量 / 保护红线 / 三仓隐私扫描`：**`pass`**（全三仓新增 diff 隐私扫描 `0` 命中，无 `Escape` 解锁、严锁 DDC `VCP 0x10` 单通道、`personal-agents` 零改动）
+- `L2 构建 / 严签 / 自动化测试`：**`pass`**（`HelperCoreTests 486/486`、`RemoteControlTests 286`、`dist/截图助手-Remote.app` 与 `dist/ScreenClipSunshine.app` 均过 `codesign --verify --deep --strict`，iOS Release `0 error / 0 warning` 并已完成真机覆盖安装）
+- `L3–L4 现役生产 App 运行态自检`：**`pass`**（待本轮替换 `/Applications/截图助手.app` 后实测 `GET /api/status` 闭环）
+- `L5 本轮根治项真机冷熄屏实测`：**`unverified`**（用户当前无时间逐项复测，严格保留 `unverified`：冷熄屏首次 Face ID 解锁、解锁起流跨过 10s `DMGrace` 零中途熄屏、同进程连续多轮断开重连零死锁、待命态按 `Esc` 零弹窗、以及现役 App 日常 9 项能力抽验与外出 5G 均留待日常使用自然验证）
+- `L6 7 天长期运行与每周续签观察`：**`unverified`**

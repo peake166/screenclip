@@ -1674,6 +1674,7 @@ private func testEncryptedUnlockAndDisconnectLockBehavior() {
     }
 
     // 6a) 正常手机断开 + lockAndSleepOnDisconnect=true -> 必须触发 1 次
+    ctrl.postRestoreLockDelayNanoseconds = 80_000_000
     ctrl.simulatedScreenLocked = false
     _ = httpRequestSync(url: endpoint("/api/session/wake"), method: "POST", token: token, body: Data())
     _ = httpRequestSync(url: endpoint("/api/session/disconnect"), method: "POST", token: token, body: Data("{\"stopRemote\":true}".utf8))
@@ -1724,6 +1725,354 @@ private func testEncryptedUnlockAndDisconnectLockBehavior() {
     expect(unlockLog.contains("REQ method=POST path=/api/session/unlock status=429 err=unlock_rate_limited"), "日志应记录 429 限流状态")
 }
 
+// MARK: - 15. 延迟锁屏重连竞态取消 + lockTransitionInFlight 423 守卫 + sunshine-last.log / companion-prev.log 落盘验证
+
+private func testLockRaceGuardAndLogPersistence() {
+    let fm = FileManager.default
+    let tmpDir = fm.temporaryDirectory.appendingPathComponent("screenclip-lock-race-\(UUID().uuidString)", isDirectory: true)
+    try? fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tmpDir) }
+
+    let mockBin = tmpDir.appendingPathComponent("mock-sunshine.sh")
+    let script = """
+    #!/bin/sh
+    echo "Info: Starting main loop"
+    echo "Info: Configuration UI available at [https://localhost:47990]"
+    trap 'exit 0' TERM INT
+    while true; do sleep 0.1; done
+    """
+    try? Data(script.utf8).write(to: mockBin)
+    try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockBin.path)
+
+    let sunshineLogURL = tmpDir.appendingPathComponent("sunshine-last.log")
+    let companionLogURL = tmpDir.appendingPathComponent("companion-last.log")
+    let companionPrevURL = tmpDir.appendingPathComponent("companion-prev.log")
+
+    let mgr = SunshineManager(
+        executablePath: mockBin.path,
+        configDirectoryURL: tmpDir.appendingPathComponent("conf", isDirectory: true),
+        logFileURL: sunshineLogURL
+    )
+    let ctrl = OfficeCompanionController(sunshineManager: mgr, hostName: "RaceGuard-Mac", hardwareActionsEnabled: false)
+    let token = "RACE1234"
+    let server = OfficeCompanionServer(port: 0, token: token, controller: ctrl, logFileURL: companionLogURL)
+    defer {
+        server.stop()
+        let sem = DispatchSemaphore(value: 0)
+        Task {
+            _ = await ctrl.shutdownAndRestore(reason: .hostShutdown)
+            sem.signal()
+        }
+        _ = sem.wait(timeout: .now() + 2.0)
+    }
+
+    // 校验方案 A 默认延迟确为 1.2s
+    expectEqual(ctrl.postRestoreLockDelayNanoseconds, 1_200_000_000, "默认延迟锁屏时长必须为 1.2s (1_200_000_000ns)")
+
+    guard let boundPort = try? server.start(), boundPort > 0 else {
+        expect(false, "竞态测试伴随服务启动失败")
+        return
+    }
+    func endpoint(_ path: String) -> URL {
+        URL(string: "http://127.0.0.1:\(boundPort)\(path)")!
+    }
+
+    let prepSem = DispatchSemaphore(value: 0)
+    Task {
+        _ = await ctrl.prepareSession(
+            enableSunshine: false,
+            standbyModeEnabled: true,
+            preventSystemSleepInStandby: true,
+            lockAndSleepOnDisconnect: true
+        )
+        prepSem.signal()
+    }
+    _ = prepSem.wait(timeout: .now() + 2.0)
+
+    // 1) 1.2s 延迟锁屏窗口内重连 -> 立即取消待执行锁屏，绝不反手锁屏
+    let lockCounterLock = NSLock()
+    var lockExecutedCount = 0
+    ctrl.onLockAndSleepExecuted = {
+        lockCounterLock.lock()
+        lockExecutedCount += 1
+        lockCounterLock.unlock()
+    }
+    ctrl.postRestoreLockDelayNanoseconds = 350_000_000 // 350ms 模拟延迟窗口
+    ctrl.simulatedScreenLocked = false
+
+    let w1 = httpRequestSync(url: endpoint("/api/session/wake"), method: "POST", token: token, body: Data())
+    expectEqual(w1.status, 200, "竞态测试第 1 次 wake 应返回 200")
+
+    let discSem = DispatchSemaphore(value: 0)
+    Task {
+        _ = await ctrl.returnToStandby(triggerLockAndSleepIfEnabled: true)
+        discSem.signal()
+    }
+    _ = discSem.wait(timeout: .now() + 2.0)
+
+    // 处于 350ms 延迟窗口内（仅过 80ms），手机立刻发起重连 wake
+    usleep(80_000)
+    let wReconnect = httpRequestSync(url: endpoint("/api/session/wake"), method: "POST", token: token, body: Data())
+    expectEqual(wReconnect.status, 200, "1.2s 延迟窗口内重连 wake 应成功返回 200")
+
+    // 等超过原 350ms 窗口，确认旧延迟锁屏已被彻底取消
+    usleep(450_000)
+    lockCounterLock.lock()
+    let countAfterCancel = lockExecutedCount
+    lockCounterLock.unlock()
+    expectEqual(countAfterCancel, 0, "延迟锁屏窗口内重连必须取消锁屏任务，绝不可反手锁屏")
+
+    // 2) lockTransitionInFlight == true 异步锁屏生效窗口期间：status.screenLocked 必须为 true，wake 必须返回 423
+    ctrl.postRestoreLockDelayNanoseconds = 40_000_000 // 40ms 后触发异步锁屏
+    ctrl.lockTransitionPollingTimeoutSeconds = 0.8
+    ctrl.simulatedScreenLocked = false
+    ctrl.simulatedLockExecutor = {
+        // 模拟 SACLockScreenImmediate 异步生效：调用后 350ms 系统 CGSSessionScreenIsLocked 才置为 true
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.35) {
+            ctrl.simulatedScreenLocked = true
+        }
+    }
+
+    let discSem2 = DispatchSemaphore(value: 0)
+    Task {
+        _ = await ctrl.returnToStandby(triggerLockAndSleepIfEnabled: true)
+        discSem2.signal()
+    }
+    _ = discSem2.wait(timeout: .now() + 2.0)
+
+    // 等待进入 lockTransitionInFlight == true（此时 simulatedScreenLocked 仍为 false）
+    let inFlightDeadline = Date().addingTimeInterval(1.0)
+    while !ctrl.isLockTransitionInFlight && Date() < inFlightDeadline {
+        usleep(10_000)
+    }
+    expect(ctrl.isLockTransitionInFlight, "触发异步锁屏后应立即进入 lockTransitionInFlight 守卫态")
+    expectEqual(ctrl.simulatedScreenLocked, false, "验证此时底层模拟锁屏标志尚未生效（处于异步窗口）")
+
+    let stInFlight = httpRequestSync(url: endpoint("/api/status"), method: "GET", token: token)
+    expectEqual(stInFlight.status, 200, "lockTransitionInFlight 期间 GET /api/status 应返回 200")
+    if let decoded = try? JSONDecoder().decode(CompanionStatusResponse.self, from: stInFlight.data) {
+        expectEqual(decoded.screenLocked, true, "lockTransitionInFlight 期间 status.screenLocked 必须为 true，绝不跳过 Face ID")
+    } else {
+        expect(false, "lockTransitionInFlight 期间 /api/status 解码失败")
+    }
+
+    let wakeInFlight = httpRequestSync(url: endpoint("/api/session/wake"), method: "POST", token: token, body: Data())
+    expectEqual(wakeInFlight.status, 423, "lockTransitionInFlight 期间 POST /api/session/wake 必须返回 423 Locked")
+
+    // 等待异步锁屏落定、守卫释放
+    let settleDeadline = Date().addingTimeInterval(1.5)
+    while ctrl.isLockTransitionInFlight && Date() < settleDeadline {
+        usleep(20_000)
+    }
+    expect(!ctrl.isLockTransitionInFlight, "异步锁屏生效后 lockTransitionInFlight 应清除")
+    expectEqual(ctrl.simulatedScreenLocked, true, "异步锁屏最终应落定为已锁屏")
+    lockCounterLock.lock()
+    let countAfterInFlight = lockExecutedCount
+    lockCounterLock.unlock()
+    expectEqual(countAfterInFlight, 1, "异步锁屏完成后应触发 1 次锁屏完成回调")
+
+    // 3) sunshine-last.log 落盘与 0600 权限校验
+    let logDeadline = Date().addingTimeInterval(1.5)
+    var sunshineLogText = ""
+    while Date() < logDeadline {
+        sunshineLogText = (try? String(contentsOf: sunshineLogURL, encoding: .utf8)) ?? ""
+        if sunshineLogText.contains("Starting main loop") { break }
+        usleep(30_000)
+    }
+    expect(fm.fileExists(atPath: sunshineLogURL.path), "SunshineManager 启动后必须落盘 sunshine-last.log")
+    expectEqual(posixPermissions(of: sunshineLogURL.path), 0o600, "sunshine-last.log 文件权限必须为 0600")
+    expect(sunshineLogText.contains("Starting main loop"), "sunshine-last.log 必须记录托管 Sunshine stdout 日志")
+
+    // 4) companion-last.log 重启轮转为 companion-prev.log（权限 0600，保留前 1 份现场）
+    server.stop()
+    let server2 = OfficeCompanionServer(port: 0, token: token, controller: ctrl, logFileURL: companionLogURL)
+    defer { server2.stop() }
+    _ = try? server2.start()
+    expect(fm.fileExists(atPath: companionPrevURL.path), "重启伴随服务时必须将前次日志轮转为 companion-prev.log")
+    expectEqual(posixPermissions(of: companionPrevURL.path), 0o600, "companion-prev.log 权限必须为 0600")
+    let prevText = (try? String(contentsOf: companionPrevURL, encoding: .utf8)) ?? ""
+    expect(prevText.contains("REQ method=POST path=/api/session/wake status=423"), "companion-prev.log 必须完整保留前一次会话日志")
+    expectEqual(posixPermissions(of: companionLogURL.path), 0o600, "新会话 companion-last.log 权限必须为 0600")
+}
+
+// MARK: - 16. 复发根治专项：解锁/断开串行防对撞 + 有界 DDC 超时守住 GREEN_LOCK-1 + 持久 UserIsActive 状态机
+
+private func testUnlockSerializationBoundedDDCAndUserActivityStateMachine() {
+    let fm = FileManager.default
+    let tmpDir = fm.temporaryDirectory.appendingPathComponent("screenclip-recurrence-fix-\(UUID().uuidString)", isDirectory: true)
+    try? fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tmpDir) }
+
+    // 1) 持久 UserIsActive 断言状态机：先建新再释旧、绝不 0ms 即放、release 与 deinit 零泄漏
+    var nextAssertionID: UInt32 = 100
+    var createdLog: [(id: UInt32, reason: String)] = []
+    var releasedLog: [UInt32] = []
+    var timeline: [String] = []
+    let backend = PowerAssertionBackend(
+        declareUserActivity: { reason in
+            nextAssertionID += 1
+            let id = nextAssertionID
+            createdLog.append((id, reason))
+            timeline.append("create:\(id)")
+            return id
+        },
+        releaseAssertion: { id in
+            releasedLog.append(id)
+            timeline.append("release:\(id)")
+        }
+    )
+
+    do {
+        let power = LockAndPowerHelper(backend: backend)
+        expect(!power.isHoldingUserActivity, "初始态不应持有 UserIsActive 断言")
+        expect(power.acquireOrRefreshUserActivity(reason: "ScreenClipRemoteUnlockWake"), "首次申请 UserIsActive 应成功")
+        expect(power.isHoldingUserActivity, "申请后必须持续持留 UserIsActive，绝不 0ms 立刻释放")
+        expectEqual(releasedLog.count, 0, "首次申请后不应立即释放断言")
+        expectEqual(power.userActivityRefreshCount, 1, "首次申请刷新计数应为 1")
+
+        expect(power.acquireOrRefreshUserActivity(reason: "ScreenClipRemoteSessionActive"), "二次刷新 UserIsActive 应成功")
+        expect(power.isHoldingUserActivity, "刷新后仍应持续持留 UserIsActive")
+        expectEqual(power.userActivityRefreshCount, 2, "二次刷新计数应为 2")
+        expectEqual(releasedLog, [101], "刷新必须释放旧断言 101 而保留新断言 102")
+        expectEqual(timeline, ["create:101", "create:102", "release:101"], "刷新顺序必须严格先建新断言再释旧断言，零空窗")
+
+        power.releaseUserActivity()
+        expect(!power.isHoldingUserActivity, "releaseUserActivity 后应标记未持有")
+        expectEqual(releasedLog, [101, 102], "releaseUserActivity 必须释放当前断言 102")
+
+        // 再次申请 103 后退出作用域，验证 deinit 兜底释放
+        expect(power.acquireOrRefreshUserActivity(reason: "DeinitCheck"), "第三次申请应成功")
+        expect(power.isHoldingUserActivity, "作用域内应持有断言 103")
+    }
+    expectEqual(releasedLog, [101, 102, 103], "deinit 必须自动兜底释放遗留的 UserIsActive 断言 103")
+
+    // 2) Arm64DDCController.restoreOriginalBrightness(maxDurationSeconds:) 有界超时快速返回 false 且严守 GREEN_LOCK-1 保留快照
+    var panelAsleepBlocked = false
+    var liveBrightness = 72
+    let slowDDC = Arm64DDCController(transport: Arm64DDCTransport(
+        resolveService: {
+            if panelAsleepBlocked {
+                usleep(70_000)
+                return nil
+            }
+            return NSObject()
+        },
+        readVCP: { _, vcp in
+            guard vcp == 0x10 else { return nil }
+            if panelAsleepBlocked {
+                usleep(70_000)
+                return nil
+            }
+            return (liveBrightness, 100)
+        },
+        writeVCP: { _, vcp, val in
+            guard vcp == 0x10 else { return false }
+            liveBrightness = Int(val)
+            return true
+        },
+        sleepMicroseconds: { us in
+            usleep(min(us, 80_000))
+        }
+    ))
+
+    let dimRes = slowDDC.dimToZeroVerified()
+    expect(dimRes.ok && slowDDC.savedBrightnessSnapshot == 72, "有界 DDC 测试前应先成功压暗并快照原亮度 72")
+
+    // 模拟熄屏后 I2C 阻塞，要求在 maxDurationSeconds=0.25s 内及时返回 false 且不丢失快照
+    panelAsleepBlocked = true
+    let startTime = Date()
+    let restoreTimedOut = slowDDC.restoreOriginalBrightness(maxDurationSeconds: 0.25)
+    let elapsedSec = Date().timeIntervalSince(startTime)
+    expect(!restoreTimedOut, "熄屏 I2C 超时耗尽预算后 restoreOriginalBrightness 必须返回 false")
+    expect(elapsedSec < 0.8, "有界 DDC 还原必须在预算附近迅速中止，绝不卡死 19 秒（实际耗时 \(String(format: "%.2f", elapsedSec))s）")
+    expectEqual(slowDDC.savedBrightnessSnapshot, 72, "超时失败后必须保留原亮度快照 72 供后续兜底恢复")
+    expect(slowDDC.isDimmedState, "超时失败后必须保持 isDimmedState=true 避免误判已还原")
+
+    // 3) performEncryptedUnlock 与 returnToStandby 严格串行互斥（绝不撞车）+ DDC 失败保留 remote-restore-state.json
+    let mockBin = tmpDir.appendingPathComponent("mock-sunshine.sh")
+    let script = """
+    #!/bin/sh
+    echo "Info: Starting main loop"
+    trap 'exit 0' TERM INT
+    while true; do sleep 0.1; done
+    """
+    try? Data(script.utf8).write(to: mockBin)
+    try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockBin.path)
+
+    let baselinePath = tmpDir.appendingPathComponent("remote-restore-state.json").path
+    let mgr = SunshineManager(executablePath: mockBin.path, configDirectoryURL: tmpDir.appendingPathComponent("conf", isDirectory: true))
+    let ctrl = OfficeCompanionController(sunshineManager: mgr, hostName: "SerialUnlock-Mac", hardwareActionsEnabled: false)
+    let token = "SERI8899"
+    let secretPw = "Unlock#Serial1"
+
+    let orderLock = NSLock()
+    var activeCount = 0
+    var maxConcurrent = 0
+    var events: [String] = []
+
+    let runSem = DispatchSemaphore(value: 0)
+    Task {
+        _ = await ctrl.prepareSession(
+            enableSunshine: false,
+            restoreStatePath: baselinePath,
+            standbyModeEnabled: true,
+            preventSystemSleepInStandby: true,
+            lockAndSleepOnDisconnect: false
+        )
+        _ = await ctrl.wakeSession(CompanionWakeRequest(preset: "landscape_1152"))
+        expect(fm.fileExists(atPath: baselinePath), "唤醒后应落盘 remote-restore-state.json")
+
+        ctrl.simulatedScreenLocked = true
+        ctrl.simulatedRestoreOutcome = { _ in
+            orderLock.lock()
+            activeCount += 1
+            if activeCount > maxConcurrent { maxConcurrent = activeCount }
+            events.append("restore_start")
+            orderLock.unlock()
+
+            usleep(160_000)
+
+            orderLock.lock()
+            events.append("restore_end")
+            activeCount -= 1
+            orderLock.unlock()
+            return (resolutionOK: true, ddcOK: false) // 故意模拟 DDC 还原失败验证 GREEN_LOCK-1
+        }
+        ctrl.simulatedUnlockExecutor = { pw in
+            orderLock.lock()
+            activeCount += 1
+            if activeCount > maxConcurrent { maxConcurrent = activeCount }
+            events.append("unlock_exec")
+            orderLock.unlock()
+            defer {
+                orderLock.lock()
+                activeCount -= 1
+                orderLock.unlock()
+            }
+            return pw == secretPw
+        }
+
+        let chal = ctrl.issueUnlockChallenge()
+        let cipher = encryptUnlockPasswordForTest(password: secretPw, token: token, challengeId: chal.challengeId, nonceBase64: chal.nonceBase64)!
+
+        async let standbyTask = ctrl.returnToStandby(triggerLockAndSleepIfEnabled: false)
+        // 30ms 后在 returnToStandby 正在执行途中并发发起解锁请求
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        async let unlockTask = ctrl.performEncryptedUnlock(challengeId: chal.challengeId, ciphertextBase64: cipher, token: token)
+
+        let (_, unlockRes) = await (standbyTask, unlockTask)
+        expectEqual(unlockRes.status, 200, "排队等待 returnToStandby 完成后，加密解锁应返回 200")
+        expectEqual(unlockRes.body["unlocked"] as? Bool, true, "串行排队后加密解锁应成功")
+        expectEqual(maxConcurrent, 1, "returnToStandby 与 performEncryptedUnlock 必须严格串行互斥，最大并发度必须为 1")
+        expectEqual(events, ["restore_start", "restore_end", "unlock_exec"], "performEncryptedUnlock 必须等待 returnToStandby 完整结束后才执行")
+        expect(fm.fileExists(atPath: baselinePath), "DDC 还原失败时必须保留 remote-restore-state.json（严守 GREEN_LOCK-1）")
+
+        _ = await ctrl.shutdownAndRestore(reason: .hostShutdown)
+        runSem.signal()
+    }
+    _ = runSem.wait(timeout: .now() + 5.0)
+}
+
 // MARK: - 入口执行
 
 @main
@@ -1743,6 +2092,8 @@ struct HelperCoreTestsMain {
         testOfficeCompanionServerEndToEnd()
         testStandbyWakeDisconnectAndHeadlessVirtualLifecycle()
         testEncryptedUnlockAndDisconnectLockBehavior()
+        testLockRaceGuardAndLogPersistence()
+        testUnlockSerializationBoundedDDCAndUserActivityStateMachine()
 
         print("HelperCoreTests completed: \(totalAssertions - failedAssertions)/\(totalAssertions) assertions passed (failed: \(failedAssertions))")
         exit(failedAssertions == 0 ? 0 : 1)
