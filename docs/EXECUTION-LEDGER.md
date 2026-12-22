@@ -358,3 +358,30 @@
 - `L4（667/667 全测、双包构建严签、现役 Mac 热更、iPhone 16 装机与双仓推送）`：**`pass`**（以本轮实测命令输出为准）
 - `L5（真机端到端体验：2 键胶囊右下角手感、首页极简选路、10 分钟无操作 30 秒提示与自动退出锁屏、Mac 二道兜底）`：**`unverified`**
 - `L6（7 天长期运行与每周续签观察）`：**`unverified`**
+
+
+---
+
+## 纯 Mac 侧长语音重复文字根治、脱敏语音诊断日志与 Tailscale 5G 直连收尾（`2026-12-22 16:43`）
+
+### 1. 故障根因定位与纯 Mac 侧根治（零手机端改动、无需重装）
+- 用户实机长段语音反馈出现大量重复文字，排查 `companion-last.log` 与 `LocalSpeechRecognizer.swift` 坐实两项连锁根因及一项日志缺陷，并由 Mac 侧执行会话（`c90fd244-5752-47e9-81fb-54e2b5233da1`）限定在 3 个文件内完成根治：
+  1. **根因 1（超 16 字防误删降级无限复读循环）**：`RemoteControl/Helper/LocalSpeechRecognizer.swift` 新增 `syncedModelText` 与 `injectedOnScreen` 双轨同步模型，彻底移除旧版降级分支整段盲目追加 `currentSegment`；改为不可删穿保护边界后的 **4 阶段置信度优先 + 位置邻近/剩余长度守卫尾部锚点对齐（`Stage A–E`）**，即使苹果在 16 字前插逗号或修订旧字且句中含高频重复词，也仅补真正新增尾字并同步推进 `syncedModelText`，根除每 180ms 整段复读死循环，同时保持 `B3` 撤回字数 100% 对齐 `injectedOnScreen`。
+  2. **根因 2（离线引擎时间戳抖动误归档翻倍 + `B1` 中文同首字停顿保护）**：过滤 `<= 0.001s` 占位时间戳，在 `shouldTreatAsEngineReset` 最高优先级增加收紧后的 `isContinuationOrRevision(old:new:)`（闭合独立审核 `B1`：旧段缩短须满足高保留比例，短句前 2 字微调限定 `<= 5` 字，`contains` 与 2-gram 均加长度比例下限，既拦截时间戳归零/微倒退引起的整句翻倍，又放行中文连续两句同首字/同前两字停顿重置零退格擦除）；`archiveCurrentSegment()` 放开重叠去重上限至 256 字；`rolloverRecognitionRequestLocked` 同步 `lastPartialPushedText`（闭合 `N1`）。
+  3. **日志降噪与纯数字脱敏语音诊断**：`LocalSpeechRecognizer.swift` 新增纯数值 `SpeechTurnDiagnostics`（零文本字段），`OfficeCompanionServer.swift` 对正常 `200` `/api/voice/chunk` 静默防刷爆 200 KB 日志，并在 `/api/voice/end` 记录纯数字摘要（时长、分片、切段、重置、降级、退格与上屏字数），HTTP `/api/voice/*` 契约 100% 兼容现役 iOS `3344633`。
+  4. **回归单测补强**：`RemoteControl/Helper/Tests/HelperCoreTests.swift` 新增 78 项覆盖复读死循环、插逗号改末字、重复高频词防早位倒跳、时间戳抖动、节流跨重置、中文同首字/同前两字/3 字词停顿重置反例及日志脱敏降噪断言，总计 **`745/745`**。
+
+### 2. 独立审核、同版 L4 验证与现役热更签收
+- **独立审核（`independent-reviewer · 16968684-3fad-4755-8b6c-010cae15a1d7`）**：第 1 轮检出中文同首字/同前两字停顿重置阻断项 `B1` 与 `N1`；第 2 轮同版增量复核裁决 **`L1–L3 pass`（0 阻断）**；总控按用户授权完成 `/Applications/截图助手.app` 原子热替换后，独立审核员对写前/写后实证及 `x-sc-token` 200 状态完成事后签收 **`pass`**。
+- **同版 L4 实证**：`-warnings-as-errors` `HelperCoreTests 745/745`（0 警告）、`RemoteControlTests 286/286`、远控版 `dist/截图助手-Remote.app` 严签与 `--companion-self-check` 全绿、默认公版 `dist/截图助手.app` 严签且 `PUBLIC_PLIST_CLEAN` 无 Helper、隐私扫描 `0` 命中、现役 `/Applications/截图助手.app` 替换后四项权限与零紫点待命全绿。
+
+### 3. 外网 5G 方案落地（Tailscale IPv6 P2P 直连，零代码改动）
+- 排查确认电信光猫默认拦截外网主动 IPv6 入站，同时发现 Mac 代理客户端默认接管了 IPv6 出口路由；关闭 Mac 代理客户端「启用 IPv6」并按用户选择安装官方 Mac + iOS Tailscale（关闭 Tailscale DNS 接管、小火箭自动避让 `100.64.0.0/10`）后，无需改光猫、无需买路由器、无需改两端业务代码：
+  - **5G 端到端真机实测 `pass`（`2026-12-22 16:38–16:39`）**：手机纯 5G 通过 Tailscale 固定地址接入自有 iOS 客户端，实测建立 **IPv6 P2P 真直连（`active; direct`，零中转）**，完成约 10 MB 实时视频推流、多次切桌面（`POST /api/space 200`）及优雅断开归位待命（`POST /api/session/disconnect 200`），Mac 代理全程保持在线零干扰。
+
+### 4. 当前分层四态裁决（阶段收尾状态）
+- `L1–L4（Mac 长语音防重复修复、745/745 全测、双包严签、现役热更与主仓推送）`：**`pass`**
+- `L5（真机端到端实测）`：
+  - **已实测 `pass`**：纯 5G 经 Tailscale IPv6 P2P 直连远控、切屏与断开归位；今早 `08:52` 一轮 `37.2s` 长语音通过新版脱敏日志实证 `degrades=0, chars=78`；
+  - **保持 `unverified`**：60–180s 跨 45s 滚动切段极端长语音与复杂停顿实测、无操作 10 分钟自动退控锁屏全流程与方案 B 开启 Mac 声音同步真机听感。
+- `L6（7 天长期运行与每周续签观察）`：**`unverified`**

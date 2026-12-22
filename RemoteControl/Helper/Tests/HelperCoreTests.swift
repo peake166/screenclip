@@ -2964,6 +2964,301 @@ func testIdleAutoDisconnectFallbackWatchdog() {
     _ = sem.wait(timeout: .now() + 8.0)
 }
 
+func testLongSpeechDeduplicationAndDiagnosticsRegression() {
+    func applyEditToScreen(_ screen: inout String, edit: (deleteCount: Int, appendText: String)) {
+        if edit.deleteCount > 0 {
+            let keep = max(0, screen.count - edit.deleteCount)
+            screen = String(screen.prefix(keep))
+        }
+        screen += edit.appendText
+    }
+
+    // ------------------------------------------------------------
+    // 回归 1（根因 1）：committedPrefix 非空 + 当前段 >20 字 -> 句首第 5 字处插逗号 + 句尾增 1 字（触发 >16 降级）
+    // 随后连续 5 次每 0.18s 各新增 2 字，必须绝不整段复读、绝不落入复读死循环！
+    // ------------------------------------------------------------
+    var t1 = StreamingSpeechTextTracker()
+    var s1 = ""
+    let p0 = t1.applyPartial(text: "前导归档句子。", firstSegmentTimestamp: 0.4)
+    applyEditToScreen(&s1, edit: t1.computeIncrementalEdit(targetFullText: p0))
+    t1.commitCurrentSegmentForRollover()
+
+    let baseSeg = "我今天下午准备去公司整理一下项目的全部会议纪要" // 23 字
+    let p1 = t1.applyPartial(text: baseSeg, firstSegmentTimestamp: 0.5)
+    applyEditToScreen(&s1, edit: t1.computeIncrementalEdit(targetFullText: p1))
+    expectEqual(s1, "前导归档句子。我今天下午准备去公司整理一下项目的全部会议纪要", "回归 1：初始长段应完整上屏")
+
+    // 苹果在句首第 5 字后插入逗号，同时句尾新增 1 字「和」 -> 公共前缀到第 5 字，rawDeleteCount = 18 > 16
+    let commaInserted = "我今天下午，准备去公司整理一下项目的全部会议纪要和"
+    let p2 = t1.applyPartial(text: commaInserted, firstSegmentTimestamp: 0.5)
+    let e2 = t1.computeIncrementalEdit(targetFullText: p2)
+    applyEditToScreen(&s1, edit: e2)
+    expectEqual(e2.deleteCount, 0, "回归 1：尾部锚点对齐应零退格不狂删")
+    expectEqual(e2.appendText, "和", "回归 1：前部插逗号并尾增 1 字时，必须仅追加新尾字「和」，严禁整段复读")
+    expectEqual(t1.degradedFallbackCount, 1, "回归 1：本次应记录 1 次安全降级")
+
+    // 随后连续 5 次每次新增 2 字：因为 syncedModelText 已推进，绝不再次进入降级循环！
+    let increments = ["开发", "计划", "然后", "同步", "大家"]
+    var rollingModelSeg = commaInserted
+    for inc in increments {
+        rollingModelSeg += inc
+        let pf = t1.applyPartial(text: rollingModelSeg, firstSegmentTimestamp: 0.5)
+        let ef = t1.computeIncrementalEdit(targetFullText: pf)
+        applyEditToScreen(&s1, edit: ef)
+        expectEqual(ef.deleteCount, 0, "回归 1：后续增量「\(inc)」绝不应退格")
+        expectEqual(ef.appendText, inc, "回归 1：后续增量应精确只追加「\(inc)」，绝不复读")
+    }
+    expectEqual(t1.degradedFallbackCount, 1, "回归 1：syncedModelText 推进后后续 5 次增量绝不再触发降级")
+    expectEqual(
+        s1,
+        "前导归档句子。我今天下午准备去公司整理一下项目的全部会议纪要和开发计划然后同步大家",
+        "回归 1：整段最终屏幕文本必须零重复、严格等于真实上屏内容"
+    )
+    expectEqual(s1, t1.injectedOnScreen, "回归 1：injectedOnScreen 必须与模拟屏幕完全一致")
+
+    // ------------------------------------------------------------
+    // 回归 2：>20 字长句前部插逗号的同时，最末 1 字改同音字 -> trimTail=1 锚点精准退 1 字补正，零重复不删穿 16 字
+    // ------------------------------------------------------------
+    var t2 = StreamingSpeechTextTracker()
+    var s2 = ""
+    let long2Old = "今天早上开会讨论了新版本发布流程和上线验首" // 21 字，尾字「首」同音错字
+    applyEditToScreen(&s2, edit: t2.computeIncrementalEdit(targetFullText: t2.applyPartial(text: long2Old, firstSegmentTimestamp: 0.6)))
+    let long2New = "今天早上，开会讨论了新版本发布流程和上线验收" // 第 4 字后插逗号 + 尾字「首」->「收」
+    let eLong2 = t2.computeIncrementalEdit(targetFullText: t2.applyPartial(text: long2New, firstSegmentTimestamp: 0.6))
+    applyEditToScreen(&s2, edit: eLong2)
+    expectEqual(eLong2.deleteCount, 1, "回归 2：插逗号同时改末 1 字同音字应通过 trimTail 仅退格 1 字")
+    expectEqual(eLong2.appendText, "收", "回归 2：应仅补正尾字「收」且零复读")
+    expectEqual(s2, "今天早上开会讨论了新版本发布流程和上线验收", "回归 2：屏幕上应精准修正末字且零重复")
+    // 接着再增 3 字确认不复读
+    let eLong2Next = t2.computeIncrementalEdit(targetFullText: t2.applyPartial(text: long2New + "的工作", firstSegmentTimestamp: 0.6))
+    applyEditToScreen(&s2, edit: eLong2Next)
+    expectEqual(eLong2Next.deleteCount, 0, "回归 2：后续增量不应退格")
+    expectEqual(eLong2Next.appendText, "的工作", "回归 2：后续增量应仅追加「的工作」")
+    expectEqual(s2, "今天早上开会讨论了新版本发布流程和上线验收的工作", "回归 2：后续追加后零重复")
+
+    // ------------------------------------------------------------
+    // 回归 2B：高频词「可以」同时出现在句首与句尾 + 前部插逗号 + 句尾「可以」->「行不行」
+    // Stage B 必须优先于 2 字短锚点命中高置信长锚点「最后再确认一下」，输出 deleteCount=2, appendText="行不行"，零 23 字复读！
+    // ------------------------------------------------------------
+    var t2b = StreamingSpeechTextTracker()
+    var s2b = ""
+    let repeatWordOld = "今天可以先把功能做完然后测试一下最后再确认一下可以" // 25 字
+    applyEditToScreen(&s2b, edit: t2b.computeIncrementalEdit(targetFullText: t2b.applyPartial(text: repeatWordOld, firstSegmentTimestamp: 0.6)))
+    let repeatWordNew = "今天可以，先把功能做完然后测试一下最后再确认一下行不行" // 第 4 字后插逗号 + 句尾「可以」->「行不行」
+    let e2b = t2b.computeIncrementalEdit(targetFullText: t2b.applyPartial(text: repeatWordNew, firstSegmentTimestamp: 0.6))
+    applyEditToScreen(&s2b, edit: e2b)
+    expectEqual(e2b.deleteCount, 2, "回归 2B：Stage B 应优先命中长锚点并精准退格 2 字（「可以」）")
+    expectEqual(e2b.appendText, "行不行", "回归 2B：应仅补正「行不行」，绝不可命中开头「可以」复读 23 字")
+    expectEqual(s2b, "今天可以先把功能做完然后测试一下最后再确认一下行不行", "回归 2B：最终屏幕必须精准修正句尾且零复读")
+
+    // ------------------------------------------------------------
+    // 回归 2C：句尾整体重写（末尾 6 字全改）且前文含相同 2 字高频词「可以」防倒跳误命中
+    // Stage C 必须拒绝开头第 2 位「可以」的远距误命中，安全降级返回 (0, "")；随后多说「好的」仅追加「好的」！
+    // ------------------------------------------------------------
+    var t2c = StreamingSpeechTextTracker()
+    var s2c = ""
+    applyEditToScreen(&s2c, edit: t2c.computeIncrementalEdit(targetFullText: t2c.applyPartial(text: repeatWordOld, firstSegmentTimestamp: 0.6)))
+    let rewriteTailNew = "今天可以，先把功能做完然后测试一下已经全部改掉了"
+    let e2c = t2c.computeIncrementalEdit(targetFullText: t2c.applyPartial(text: rewriteTailNew, firstSegmentTimestamp: 0.6))
+    applyEditToScreen(&s2c, edit: e2c)
+    expectEqual(e2c.deleteCount, 0, "回归 2C：句尾全重写且无邻近锚点时应安全降级零退格")
+    expectEqual(e2c.appendText, "", "回归 2C：Stage C 必须拒绝早位「可以」误命中，返回空追加杜绝整段复读")
+    expectEqual(s2c, repeatWordOld, "回归 2C：安全降级后屏幕零复读")
+
+    let e2cNext = t2c.computeIncrementalEdit(targetFullText: t2c.applyPartial(text: rewriteTailNew + "好的", firstSegmentTimestamp: 0.6))
+    applyEditToScreen(&s2c, edit: e2cNext)
+    expectEqual(e2cNext.deleteCount, 0, "回归 2C：后续多说「好的」绝不应退格")
+    expectEqual(e2cNext.appendText, "好的", "回归 2C：推进 syncedModelText 后后续增量应精确只追加「好的」")
+    expectEqual(s2c, repeatWordOld + "好的", "回归 2C：最终屏幕仅新增「好的」零重复")
+
+    // ------------------------------------------------------------
+    // 回归 3（根因 2）：30 字长句识别中 firstSegmentTimestamp 从 0.42 -> 0.0 -> 0.34 -> 0.45 抖动，
+    // 且伴随句首改 1 字与插逗号 -> 必须一票否决重置，committedPrefix == ""、engineResetCount == 0、屏幕零翻倍！
+    // ------------------------------------------------------------
+    var t3 = StreamingSpeechTextTracker()
+    var s3 = ""
+    let stepA = "我们现在正在测试长语音边说边上屏在苹果离线引擎上的实际稳定表现" // 31 字
+    applyEditToScreen(&s3, edit: t3.computeIncrementalEdit(targetFullText: t3.applyPartial(text: stepA, firstSegmentTimestamp: 0.42)))
+
+    // 时间戳抖动归零 0.0 + 句首微调「我们」->「他们」+ 句尾新增 2 字
+    let stepB = "他们现在正在测试长语音边说边上屏在苹果离线引擎上的实际稳定表现很好"
+    applyEditToScreen(&s3, edit: t3.computeIncrementalEdit(targetFullText: t3.applyPartial(text: stepB, firstSegmentTimestamp: 0.0)))
+
+    // 时间戳再微倒退到 0.34（比之前有效 0.42 小 0.08s > 0.05s）+ 前部插逗号 + 句尾新增 2 字
+    let stepC = "他们现在，正在测试长语音边说边上屏在苹果离线引擎上的实际稳定表现很好对吧"
+    applyEditToScreen(&s3, edit: t3.computeIncrementalEdit(targetFullText: t3.applyPartial(text: stepC, firstSegmentTimestamp: 0.34)))
+
+    // 时间戳回到 0.45 + 句尾加句号
+    let stepD = "他们现在，正在测试长语音边说边上屏在苹果离线引擎上的实际稳定表现很好对吧。"
+    applyEditToScreen(&s3, edit: t3.computeIncrementalEdit(targetFullText: t3.applyPartial(text: stepD, firstSegmentTimestamp: 0.45)))
+
+    expectEqual(t3.committedPrefix, "", "回归 3：同一长句时间戳归零/微倒退抖动绝不可误归档成双份")
+    expectEqual(t3.engineResetCount, 0, "回归 3：engineResetCount 必须为 0")
+    expectEqual(s3, "我们现在正在测试长语音边说边上屏在苹果离线引擎上的实际稳定表现很好对吧。", "回归 3：屏幕文本必须连贯且零翻倍重复")
+
+    // ------------------------------------------------------------
+    // 回归 3B（B1 反例 1）：同首字停顿重置（「我今天下午去开会」-> 停顿 -> 「我」-> 「我想明天再确认」）
+    // 必须正常归档第 1 句、零退格不擦除前句！
+    // ------------------------------------------------------------
+    var t3b = StreamingSpeechTextTracker()
+    var s3b = ""
+    applyEditToScreen(&s3b, edit: t3b.computeIncrementalEdit(targetFullText: t3b.applyPartial(text: "我今天下午去开会", firstSegmentTimestamp: 0.5)))
+    let e3bReset = t3b.computeIncrementalEdit(targetFullText: t3b.applyPartial(text: "我", firstSegmentTimestamp: 3.2))
+    applyEditToScreen(&s3b, edit: e3bReset)
+    expectEqual(t3b.committedPrefix, "我今天下午去开会", "回归 3B：同首字停顿重置必须归档第 1 句进 committedPrefix")
+    expectEqual(e3bReset.deleteCount, 0, "回归 3B：同首字停顿重置绝不可退格擦除第 1 句")
+    expectEqual(e3bReset.appendText, "我", "回归 3B：停顿重置首字应平滑追加「我」")
+    let e3bNext = t3b.computeIncrementalEdit(targetFullText: t3b.applyPartial(text: "我想明天再确认", firstSegmentTimestamp: 3.2))
+    applyEditToScreen(&s3b, edit: e3bNext)
+    expectEqual(e3bNext.deleteCount, 0, "回归 3B：新句继续增长不应退格")
+    expectEqual(s3b, "我今天下午去开会我想明天再确认", "回归 3B：最终屏幕必须完整保留前后两句")
+
+    // ------------------------------------------------------------
+    // 回归 3C（B1 反例 2）：同前两字停顿重置（「我们今天先做到这里」->「我们明天再继续聊」，分别验证 ts=3.5 跳跃与 ts=0.1 倒退）
+    // ------------------------------------------------------------
+    for nextTS in [3.5, 0.1] {
+        var t3c = StreamingSpeechTextTracker()
+        var s3c = ""
+        applyEditToScreen(&s3c, edit: t3c.computeIncrementalEdit(targetFullText: t3c.applyPartial(text: "我们今天先做到这里", firstSegmentTimestamp: 0.5)))
+        let e3c = t3c.computeIncrementalEdit(targetFullText: t3c.applyPartial(text: "我们明天再继续聊", firstSegmentTimestamp: nextTS))
+        applyEditToScreen(&s3c, edit: e3c)
+        expectEqual(t3c.committedPrefix, "我们今天先做到这里", "回归 3C(ts=\(nextTS))：同前两字停顿重置必须归档第 1 句")
+        expectEqual(e3c.deleteCount, 0, "回归 3C(ts=\(nextTS))：同前两字停顿重置绝不可退格擦除第 1 句")
+        expectEqual(s3c, "我们今天先做到这里我们明天再继续聊", "回归 3C(ts=\(nextTS))：最终屏幕应完整拼接两句")
+    }
+
+    // ------------------------------------------------------------
+    // 回归 3D（B1 反例 3）：25 字长句内含高频 3 字词「我觉得」，停顿后第 2 句刚吐出「我觉得」（ts=3.6）
+    // ------------------------------------------------------------
+    var t3d = StreamingSpeechTextTracker()
+    var s3d = ""
+    let longWithPhrase = "今天把核心接口都梳理了一遍我觉得这套方案落地很稳妥" // 25 字，内含「我觉得」
+    applyEditToScreen(&s3d, edit: t3d.computeIncrementalEdit(targetFullText: t3d.applyPartial(text: longWithPhrase, firstSegmentTimestamp: 0.5)))
+    let e3d = t3d.computeIncrementalEdit(targetFullText: t3d.applyPartial(text: "我觉得", firstSegmentTimestamp: 3.6))
+    applyEditToScreen(&s3d, edit: e3d)
+    expectEqual(t3d.committedPrefix, longWithPhrase, "回归 3D：长句含高频 3 字词停顿重置必须归档第 1 句")
+    expectEqual(e3d.deleteCount, 0, "回归 3D：停顿重置绝不可退格擦除前句")
+    expectEqual(e3d.appendText, "我觉得", "回归 3D：应平滑追加新句开头「我觉得」")
+    expectEqual(s3d, longWithPhrase + "我觉得", "回归 3D：最终屏幕应完整保留前句并接续新句")
+
+    // ------------------------------------------------------------
+    // 回归 4：节流窗口内跨真实重置不丢前段尾字、不重复打字
+    // ------------------------------------------------------------
+    var t4 = StreamingSpeechTextTracker()
+    var s4 = ""
+    let w1 = t4.applyPartial(text: "第一句前半", firstSegmentTimestamp: 0.5)
+    applyEditToScreen(&s4, edit: t4.computeIncrementalEdit(targetFullText: w1))
+    // 节流窗口内未调用 computeIncrementalEdit，又新识别了尾字「和后半」
+    _ = t4.applyPartial(text: "第一句前半和后半", firstSegmentTimestamp: 0.5)
+    // 紧接着停顿 3 秒开启全新第二句（触发真实重置）
+    let w3 = t4.applyPartial(text: "全新第二句开始了", firstSegmentTimestamp: 3.5)
+    let ew3 = t4.computeIncrementalEdit(targetFullText: w3)
+    applyEditToScreen(&s4, edit: ew3)
+    expectEqual(t4.engineResetCount, 1, "回归 4：真实停顿新段应触发 1 次引擎重置")
+    expectEqual(ew3.deleteCount, 0, "回归 4：跨重置同步绝不应退格")
+    expectEqual(ew3.appendText, "和后半全新第二句开始了", "回归 4：必须无遗漏补齐节流期间的前段尾字「和后半」并衔接新段")
+    expectEqual(s4, "第一句前半和后半全新第二句开始了", "回归 4：最终屏幕内容必须完整零丢字零重复")
+
+    // ------------------------------------------------------------
+    // 回归 5：长重叠归档去重（>12 字重叠与完整前缀包含去重）+ 纯数字诊断计数校验
+    // ------------------------------------------------------------
+    var t5 = StreamingSpeechTextTracker()
+    let overlap18 = "这是一段超过十二个字的长重叠公共尾巴内容" // 19 字
+    _ = t5.applyPartial(text: "前文开头" + overlap18, firstSegmentTimestamp: 0.3)
+    t5.commitCurrentSegmentForRollover()
+    // 模拟滚段边界引擎重吐了整整 19 字重叠尾巴 + 新内容
+    _ = t5.applyPartial(text: overlap18 + "紧接着的新正文", firstSegmentTimestamp: 0.2)
+    t5.commitCurrentSegmentForRollover()
+    expectEqual(
+        t5.committedPrefix,
+        "前文开头" + overlap18 + "紧接着的新正文",
+        "回归 5：超过 12 字（19 字）的跨段重叠必须全量去重，绝不被旧 12 字上限截断导致重复"
+    )
+    // 模拟极端情况：新段以完整 committedPrefix 开头，归档时不得翻倍
+    _ = t5.applyPartial(text: t5.committedPrefix + "尾巴", firstSegmentTimestamp: 0.2)
+    t5.commitCurrentSegmentForRollover()
+    expectEqual(
+        t5.committedPrefix,
+        "前文开头" + overlap18 + "紧接着的新正文尾巴",
+        "回归 5：新段完整包含前段时归档绝不可翻倍"
+    )
+
+    // 纯数值诊断摘要校验（确认字段精确且不含任何文本）
+    let diagOutcome = t1.resolveFinalOutcome(
+        hasStreamingInjector: true,
+        durationSeconds: 29.8,
+        chunkCount: 146,
+        rolloverCount: 1
+    )
+    if let diag = diagOutcome.diagnostics {
+        expectEqual(diag.chunkCount, 146, "诊断摘要 chunkCount 应为 146")
+        expectEqual(diag.rolloverCount, 1, "诊断摘要 rolloverCount 应为 1")
+        expectEqual(diag.engineResetCount, 0, "诊断摘要 engineResetCount 应为 0")
+        expectEqual(diag.degradedFallbackCount, 1, "诊断摘要 degradedFallbackCount 应为 1")
+        expectEqual(diag.totalDeletedChars, 0, "诊断摘要 totalDeletedChars 应为 0")
+        expectEqual(diag.finalCharCount, t1.injectedOnScreen.count, "诊断摘要 finalCharCount 必须严格等于实写屏幕字数")
+        let logExtra = diag.sanitizedLogExtra
+        expect(logExtra.contains("dur=29.8s chunks=146 rollovers=1 resets=0 degrades=1"), "脱敏诊断字符串格式应完整精确：\(logExtra)")
+        expect(!logExtra.contains("前导") && !logExtra.contains("会议"), "脱敏诊断日志严禁包含任何识别文本内容")
+    } else {
+        expect(false, "resolveFinalOutcome 必须附带 SpeechTurnDiagnostics")
+    }
+
+    // ------------------------------------------------------------
+    // 回归 6：HTTP /api/voice/chunk 200 正常分片不刷爆日志 + /api/voice/end 写入纯数字脱敏摘要
+    // ------------------------------------------------------------
+    let fm = FileManager.default
+    let tmpDir = fm.temporaryDirectory.appendingPathComponent("screenclip-voice-log-\(UUID().uuidString)", isDirectory: true)
+    try? fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tmpDir) }
+
+    let mgr = SunshineManager(executablePath: "/nonexistent/sunshine", configDirectoryURL: tmpDir.appendingPathComponent("conf", isDirectory: true))
+    let ctrl = OfficeCompanionController(sunshineManager: mgr, hostName: "VoiceLog-Mac", hardwareActionsEnabled: false)
+    let token = "VLOG4433"
+    let port: UInt16 = 19477
+    let logFile = tmpDir.appendingPathComponent("voice-companion.log")
+    let server = OfficeCompanionServer(port: port, token: token, controller: ctrl, logFileURL: logFile)
+    _ = try? server.start()
+    defer { server.stop() }
+    usleep(120_000)
+
+    let reqURL: (String) -> URL = { path in URL(string: "http://127.0.0.1:\(port)\(path)")! }
+    let startResp = httpRequestSync(url: reqURL("/api/voice/start"), method: "POST", token: token, body: Data("{\"sampleRate\":16000}".utf8))
+    expectEqual(startResp.status, 200, "POST /api/voice/start 应返回 200")
+    var turnId = ""
+    if let dict = try? JSONSerialization.jsonObject(with: startResp.data) as? [String: Any] {
+        turnId = dict["turnId"] as? String ?? ""
+    }
+    expect(!turnId.isEmpty, "start 应返回有效 turnId")
+
+    // 发送 6 片合法 PCM16（全 200）+ 1 片非偶数长度非法分片（400 错误应落日志）
+    let validPCM = Data(repeating: 0, count: 640)
+    for seq in 0..<6 {
+        let r = httpRequestSync(url: reqURL("/api/voice/chunk?turnId=\(turnId)&seq=\(seq)"), method: "POST", token: token, body: validPCM, contentType: "application/octet-stream")
+        expectEqual(r.status, 200, "正常 /api/voice/chunk seq=\(seq) 应返回 200")
+    }
+    let badChunk = httpRequestSync(url: reqURL("/api/voice/chunk?turnId=\(turnId)&seq=99"), method: "POST", token: token, body: Data([0x01, 0x02, 0x03]), contentType: "application/octet-stream")
+    expectEqual(badChunk.status, 400, "奇数长度非法 PCM16 分片应返回 400")
+
+    let endResp = httpRequestSync(url: reqURL("/api/voice/end?turnId=\(turnId)"), method: "POST", token: token, body: Data("{}".utf8))
+    expectEqual(endResp.status, 200, "POST /api/voice/end 应返回 200")
+
+    if let logContent = try? String(contentsOf: logFile, encoding: .utf8) {
+        let lines = logContent.split(separator: "\n").map(String.init)
+        let okChunkLogLines = lines.filter { $0.contains("path=/api/voice/chunk") && $0.contains("status=200") }
+        let errChunkLogLines = lines.filter { $0.contains("path=/api/voice/chunk") && $0.contains("status=400") }
+        let endLogLines = lines.filter { $0.contains("path=/api/voice/end") && $0.contains("status=200") }
+        expectEqual(okChunkLogLines.count, 0, "正常 200 的 /api/voice/chunk 绝不可逐片刷盘污染 200KB 日志")
+        expectEqual(errChunkLogLines.count, 1, "异常 400 的 /api/voice/chunk 必须保留错误日志便于排障")
+        expectEqual(endLogLines.count, 1, "POST /api/voice/end 应记录 1 条脱敏诊断汇总日志")
+        if let endLine = endLogLines.first {
+            expect(endLine.contains("chunks=6") && endLine.contains("resets=0") && endLine.contains("degrades=0"), "/api/voice/end 日志应包含纯数值诊断摘要：\(endLine)")
+        }
+    } else {
+        expect(false, "伴随诊断日志应可读")
+    }
+}
+
 // MARK: - 入口执行
 
 @main
@@ -2989,6 +3284,7 @@ struct HelperCoreTestsMain {
         testAudioSyncControlPlanB()
         testStreamingSpeechTextTrackerAndLongVoice()
         testIdleAutoDisconnectFallbackWatchdog()
+        testLongSpeechDeduplicationAndDiagnosticsRegression()
 
         print("HelperCoreTests completed: \(totalAssertions - failedAssertions)/\(totalAssertions) assertions passed (failed: \(failedAssertions))")
         exit(failedAssertions == 0 ? 0 : 1)

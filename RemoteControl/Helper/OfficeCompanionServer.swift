@@ -389,6 +389,7 @@ public final class OfficeCompanionController {
     private var pendingOrphanUnlockTask: Task<Void, Never>? = nil
     private var pendingIdleTimeoutTask: Task<Void, Never>? = nil
     private var lastCompanionActivityUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    private var simulatedVoiceChunkCounts: [String: Int] = [:]
     private var lockTransitionInFlight: Bool = false
 
     // 上层回调（供 IPCClient 向主进程回报）
@@ -2485,6 +2486,9 @@ public final class OfficeCompanionController {
     public func startVoiceSession(sampleRate: Int = 16000, lang: String = "zh-CN") async -> (ok: Bool, status: Int, body: [String: Any]) {
         let turnId = UUID().uuidString
         guard hardwareActionsEnabled else {
+            stateLock.withLock {
+                simulatedVoiceChunkCounts[turnId] = 0
+            }
             return (true, 200, ["ok": true, "turnId": turnId])
         }
         let result = await speechRecognizer.startSessionAsync(id: turnId, sampleRate: sampleRate, channels: 1, lang: lang)
@@ -2512,16 +2516,31 @@ public final class OfficeCompanionController {
         }
         if hardwareActionsEnabled {
             speechRecognizer.appendRawPCMChunk(id: turnId, seq: seq, pcmData: pcmData)
+        } else {
+            stateLock.withLock {
+                simulatedVoiceChunkCounts[turnId, default: 0] += 1
+            }
         }
         return (true, 200, ["ok": true, "turnId": turnId, "seq": seq, "receivedBytes": pcmData.count])
     }
 
-    public func endVoiceSession(turnId: String) async -> (ok: Bool, status: Int, response: CompanionVoiceEndResponse) {
+    public func endVoiceSession(turnId: String) async -> (ok: Bool, status: Int, response: CompanionVoiceEndResponse, diagnostics: SpeechTurnDiagnostics?) {
         guard !turnId.isEmpty else {
-            return (false, 400, CompanionVoiceEndResponse(ok: false, text: "", error: "missing_turn_id", message: "缺少 turnId"))
+            return (false, 400, CompanionVoiceEndResponse(ok: false, text: "", error: "missing_turn_id", message: "缺少 turnId"), nil)
         }
         guard hardwareActionsEnabled else {
-            return (true, 200, CompanionVoiceEndResponse(ok: true, text: ""))
+            let chunks = stateLock.withLock { simulatedVoiceChunkCounts.removeValue(forKey: turnId) ?? 0 }
+            let diag = SpeechTurnDiagnostics(
+                durationSeconds: 0.0,
+                chunkCount: chunks,
+                rolloverCount: 0,
+                engineResetCount: 0,
+                degradedFallbackCount: 0,
+                totalDeletedChars: 0,
+                totalAppendedChars: 0,
+                finalCharCount: 0
+            )
+            return (true, 200, CompanionVoiceEndResponse(ok: true, text: ""), diag)
         }
         let outcome = await speechRecognizer.endSessionAndWait(id: turnId)
         // 实时增量上屏回调已于 partial 节流与收敛阶段精确补齐尾差（alreadyInjected == true），严禁此处二次整段重复注入！
@@ -2534,7 +2553,7 @@ public final class OfficeCompanionController {
             error: outcome.errorCode,
             message: outcome.message
         )
-        return (outcome.ok, 200, resp)
+        return (outcome.ok, 200, resp, outcome.diagnostics)
     }
 
     // MARK: - 5. Sunshine 4 位 PIN 秒配对（stdin 直喂 -0）
@@ -3167,7 +3186,10 @@ public final class OfficeCompanionServer {
             let seq = Int(req.query["seq"] ?? "-1") ?? -1
             controller.recordCompanionActivity()
             let res = controller.appendVoiceChunk(turnId: turnId, seq: seq, pcmData: req.body)
-            logRequest(req, status: res.status, err: res.ok ? nil : (res.body["error"] as? String ?? "voice_chunk_failed"))
+            // 降噪：200ms 正常分片不逐片刷盘，防止 200 KB 日志被分片刷爆截断；仅出错时记录错误日志
+            if !res.ok {
+                logRequest(req, status: res.status, err: res.body["error"] as? String ?? "voice_chunk_failed")
+            }
             sendJSON(conn, status: res.status, reason: Self.httpReason(for: res.status), object: res.body)
 
         case ("POST", "/api/voice/end"):
@@ -3179,7 +3201,13 @@ public final class OfficeCompanionServer {
             }
             controller.recordCompanionActivity()
             let res = await controller.endVoiceSession(turnId: turnId)
-            logRequest(req, status: res.status, err: res.ok ? nil : (res.response.error ?? "voice_end_failed"))
+            // 严禁记录用户识别文本，仅追加纯数值脱敏诊断摘要
+            logRequest(
+                req,
+                status: res.status,
+                err: res.ok ? nil : (res.response.error ?? "voice_end_failed"),
+                extra: res.diagnostics?.sanitizedLogExtra
+            )
             sendEncodable(conn, status: res.status, reason: Self.httpReason(for: res.status), value: res.response)
 
         case ("POST", "/api/sunshine/pin"):

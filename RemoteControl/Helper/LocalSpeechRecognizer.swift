@@ -155,20 +155,67 @@ public enum PCM16AudioHelper {
     }
 }
 
-// MARK: - 实时边说边上屏文本追踪器（纯逻辑可测：防停顿重置丢前段 + 最小退格增量编辑 + 滚动接力归档）
+// MARK: - 实时边说边上屏文本追踪器（纯逻辑可测：防停顿重置丢前段 + 尾部锚点对齐消复读 + 滚动接力归档）
+
+/// 单轮语音纯数值脱敏诊断摘要（严禁包含任何识别文本内容）
+public struct SpeechTurnDiagnostics: Equatable, Sendable {
+    public let durationSeconds: Double
+    public let chunkCount: Int
+    public let rolloverCount: Int
+    public let engineResetCount: Int
+    public let degradedFallbackCount: Int
+    public let totalDeletedChars: Int
+    public let totalAppendedChars: Int
+    public let finalCharCount: Int
+
+    public init(
+        durationSeconds: Double,
+        chunkCount: Int,
+        rolloverCount: Int,
+        engineResetCount: Int,
+        degradedFallbackCount: Int,
+        totalDeletedChars: Int,
+        totalAppendedChars: Int,
+        finalCharCount: Int
+    ) {
+        self.durationSeconds = durationSeconds
+        self.chunkCount = chunkCount
+        self.rolloverCount = rolloverCount
+        self.engineResetCount = engineResetCount
+        self.degradedFallbackCount = degradedFallbackCount
+        self.totalDeletedChars = totalDeletedChars
+        self.totalAppendedChars = totalAppendedChars
+        self.finalCharCount = finalCharCount
+    }
+
+    public var sanitizedLogExtra: String {
+        let durStr = String(format: "%.1f", max(0.0, durationSeconds))
+        return "dur=\(durStr)s chunks=\(chunkCount) rollovers=\(rolloverCount) resets=\(engineResetCount) degrades=\(degradedFallbackCount) del=\(totalDeletedChars) app=\(totalAppendedChars) chars=\(finalCharCount)"
+    }
+}
 
 public struct StreamingSpeechTextTracker {
-    /// 单次同音字微调允许的最大退格上限（超过则安全降级防误删正文）
+    /// 单次同音字微调允许的最大退格上限（超过则进入尾部锚点对齐安全降级，绝不狂删正文或整段复读）
     public static let maxSafeAutoDeleteCount = 16
+    /// 视为有效语音时间戳的最小阈值（排除 macOS 离线识别偶发的 0.0 占位值）
+    private static let validTimestampEpsilon: TimeInterval = 0.001
 
     /// 已锁定归档的前序句子（绝不被后续自动回删删穿）
     public private(set) var committedPrefix: String = ""
     /// 当前活跃识别段文本
     public private(set) var currentSegment: String = ""
-    /// 当前活跃识别段首个语音分段的时间戳
+    /// 当前活跃识别段首个语音分段的有效时间戳
     public private(set) var lastFirstSegmentTimestamp: TimeInterval? = nil
-    /// 本轮已通过增量回调真实写入目标输入框的精确文本
+    /// 本轮已通过增量回调真实写入目标输入框的精确文本（撤回字数唯一真源）
     public private(set) var injectedOnScreen: String = ""
+    /// 上一次增量对齐同步完成的完整模型文本（正常等于 injectedOnScreen；超限降级后同步推进至最新 targetFullText 以根治复读循环）
+    public private(set) var syncedModelText: String = ""
+
+    // 纯数值诊断计数器（绝不记录任何文本）
+    public private(set) var engineResetCount: Int = 0
+    public private(set) var degradedFallbackCount: Int = 0
+    public private(set) var totalDeletedChars: Int = 0
+    public private(set) var totalAppendedChars: Int = 0
 
     public init() {}
 
@@ -177,6 +224,11 @@ public struct StreamingSpeechTextTracker {
         currentSegment = ""
         lastFirstSegmentTimestamp = nil
         injectedOnScreen = ""
+        syncedModelText = ""
+        engineResetCount = 0
+        degradedFallbackCount = 0
+        totalDeletedChars = 0
+        totalAppendedChars = 0
     }
 
     public var fullText: String {
@@ -191,14 +243,22 @@ public struct StreamingSpeechTextTracker {
             return fullText
         }
 
-        if !currentSegment.isEmpty && shouldTreatAsEngineReset(newText: trimmed, newFirstTimestamp: firstSegmentTimestamp) {
+        let validNewTS: TimeInterval? = {
+            guard let ts = firstSegmentTimestamp, ts.isFinite, ts > Self.validTimestampEpsilon else {
+                return nil
+            }
+            return ts
+        }()
+
+        if !currentSegment.isEmpty && shouldTreatAsEngineReset(newText: trimmed, validNewTimestamp: validNewTS) {
             archiveCurrentSegment()
+            engineResetCount += 1
             currentSegment = trimmed
-            lastFirstSegmentTimestamp = firstSegmentTimestamp
+            lastFirstSegmentTimestamp = validNewTS
         } else {
             currentSegment = trimmed
-            if let ts = firstSegmentTimestamp {
-                lastFirstSegmentTimestamp = ts
+            if let validNewTS {
+                lastFirstSegmentTimestamp = validNewTS
             }
         }
         return fullText
@@ -210,89 +270,217 @@ public struct StreamingSpeechTextTracker {
         lastFirstSegmentTimestamp = nil
     }
 
-    /// 计算从已上屏文本 `injectedOnScreen` 演进到 `targetFullText` 所需的最小退格数与新增文本。
+    /// 计算从上次已同步模型文本 `syncedModelText` 演进到 `targetFullText` 所需的最小退格数与新增文本。
     /// - 严格保护 `committedPrefix` 绝不被删穿；
-    /// - 若极端抖动导致退格数超过 `maxSafeAutoDeleteCount`（16 字），安全降级为不狂删只做无重复安全追加；
-    /// - 同步更新 `injectedOnScreen` 与真实屏幕状态严格一致。
+    /// - 当回删超过 `maxSafeAutoDeleteCount`（16 字）或超过屏幕可删区间时，采用「尾部锚点对齐」安全降级，
+    ///   绝不整段复读，也绝不狂删正文，并同步推进 `syncedModelText = targetFullText` 彻底消灭复读死循环；
+    /// - 严格按真实发出的 `(deleteCount, appendText)` 同步更新 `injectedOnScreen`，保障 B3 撤回字数 100% 精确。
     public mutating func computeIncrementalEdit(targetFullText: String) -> (deleteCount: Int, appendText: String) {
-        if targetFullText == injectedOnScreen {
+        if targetFullText == syncedModelText {
             return (0, "")
         }
 
-        let oldChars = Array(injectedOnScreen)
+        let oldChars = Array(syncedModelText)
         let newChars = Array(targetFullText)
         let committedChars = Array(committedPrefix)
 
-        // 计算已上屏内容中与已归档前缀对齐的不可删穿保护边界
+        // 模型侧不可删穿边界（对齐 committedPrefix）
         let protectedLen = commonPrefixLength(oldChars, committedChars)
         let rawCommonLen = commonPrefixLength(oldChars, newChars)
         let effectiveCommonLen = max(rawCommonLen, protectedLen)
         let rawDeleteCount = max(0, oldChars.count - effectiveCommonLen)
 
-        if rawDeleteCount > Self.maxSafeAutoDeleteCount {
-            // 极端异常抖动安全降级：绝不狂删超过 16 字；仅当目标尾部存在未上屏新段时做安全追加
-            let safeAppend: String
-            if targetFullText.hasPrefix(injectedOnScreen) {
-                safeAppend = String(targetFullText.dropFirst(injectedOnScreen.count))
-            } else if !currentSegment.isEmpty && !injectedOnScreen.hasSuffix(currentSegment) && !committedPrefix.isEmpty && targetFullText.hasPrefix(committedPrefix) {
-                // 已归档段后开启了全新段但旧段超 16 字无法安全回删：仅追加当前新段
-                safeAppend = currentSegment
-            } else if newChars.count > oldChars.count {
-                safeAppend = String(newChars[oldChars.count...])
+        // 屏幕侧不可删穿边界（绝不删穿已归档前缀）
+        let screenChars = Array(injectedOnScreen)
+        let screenProtectedLen = commonPrefixLength(screenChars, committedChars)
+        let maxDeletableOnScreen = max(0, screenChars.count - screenProtectedLen)
+
+        if rawDeleteCount <= Self.maxSafeAutoDeleteCount && rawDeleteCount <= maxDeletableOnScreen {
+            let appendText: String
+            if effectiveCommonLen < newChars.count {
+                appendText = String(newChars[effectiveCommonLen...])
             } else {
-                safeAppend = ""
+                appendText = ""
             }
-            if !safeAppend.isEmpty {
-                injectedOnScreen += safeAppend
-            }
-            return (0, safeAppend)
+            let keptScreen = Array(screenChars.prefix(screenChars.count - rawDeleteCount))
+            injectedOnScreen = String(keptScreen) + appendText
+            syncedModelText = targetFullText
+            totalDeletedChars += rawDeleteCount
+            totalAppendedChars += appendText.count
+            return (rawDeleteCount, appendText)
         }
 
-        let appendText: String
-        if effectiveCommonLen < newChars.count {
-            appendText = String(newChars[effectiveCommonLen...])
-        } else {
-            appendText = ""
+        // 超限安全降级分支：4 阶段置信度优先 + 位置邻近守卫的尾部锚点对齐（杜绝高频词早位误命中与复读循环）
+        degradedFallbackCount += 1
+        let oldEditable = Array(oldChars[protectedLen...])
+        let newEditableStart = min(protectedLen, newChars.count)
+        let newEditable = Array(newChars[newEditableStart...])
+
+        func tryMatchSuffixAnchor(
+            trimTail: Int,
+            minAnchorLen: Int,
+            maxAnchorLen: Int,
+            isHighConfidence: Bool
+        ) -> (deleteCount: Int, appendText: String)? {
+            let oldAnchorEnd = oldEditable.count - trimTail
+            let upper = min(maxAnchorLen, oldAnchorEnd)
+            guard upper >= minAnchorLen else { return nil }
+            for anchorLen in stride(from: upper, through: minAnchorLen, by: -1) {
+                let anchor = oldEditable[(oldAnchorEnd - anchorLen)..<oldAnchorEnd]
+                guard let pos = lastMatchIndex(of: anchor, in: newEditable) else { continue }
+                let tailStart = pos + anchorLen
+                let remainingCount = max(0, newEditable.count - tailStart)
+                if isHighConfidence {
+                    // 高置信长锚点（>=4 字）：防倒跳几十字符匹配前文重复词组，且限制待补尾部长度
+                    guard tailStart >= max(0, oldAnchorEnd - 12),
+                          remainingCount <= Self.maxSafeAutoDeleteCount + 8 else {
+                        continue
+                    }
+                } else {
+                    // 低置信短锚点（2–3 字）：仅允许紧贴旧句尾匹配，彻底拒绝早位高频词（如开头/末尾均含「可以」）误命中
+                    guard abs(tailStart - oldAnchorEnd) <= 6,
+                          remainingCount <= 10 else {
+                        continue
+                    }
+                }
+                let appended = tailStart < newEditable.count ? String(newEditable[tailStart...]) : ""
+                return (trimTail, appended)
+            }
+            return nil
         }
 
-        // 严格按实际发送的退格与追加同步更新 injectedOnScreen
-        let keptChars = Array(oldChars.prefix(oldChars.count - rawDeleteCount))
-        injectedOnScreen = String(keptChars) + appendText
-        return (rawDeleteCount, appendText)
+        var matchedEdit: (deleteCount: Int, appendText: String)? = nil
+
+        // Stage A：高置信长锚点（4..12 字）且 trimTail = 0（零退格优先）
+        matchedEdit = tryMatchSuffixAnchor(trimTail: 0, minAnchorLen: 4, maxAnchorLen: 12, isHighConfidence: true)
+
+        // Stage B：高置信长锚点（4..12 字）+ trimTail = 1...3（优先于 2–3 字短锚点，精准处理前部插逗号+末 1–3 字改词）
+        if matchedEdit == nil {
+            let maxTrimB = min(3, min(maxDeletableOnScreen, max(0, oldEditable.count - 4)))
+            if maxTrimB >= 1 {
+                for trimTail in 1...maxTrimB {
+                    if let hit = tryMatchSuffixAnchor(trimTail: trimTail, minAnchorLen: 4, maxAnchorLen: 12, isHighConfidence: true) {
+                        matchedEdit = hit
+                        break
+                    }
+                }
+            }
+        }
+
+        // Stage C：低置信短锚点（2..3 字）且 trimTail = 0（严格受紧邻句尾位置守卫保护）
+        if matchedEdit == nil {
+            matchedEdit = tryMatchSuffixAnchor(trimTail: 0, minAnchorLen: 2, maxAnchorLen: 3, isHighConfidence: false)
+        }
+
+        // Stage D：低置信 3 字锚点 + trimTail = 1...3（严格受紧邻句尾位置守卫保护）
+        if matchedEdit == nil {
+            let maxTrimD = min(3, min(maxDeletableOnScreen, max(0, oldEditable.count - 3)))
+            if maxTrimD >= 1 {
+                for trimTail in 1...maxTrimD {
+                    if let hit = tryMatchSuffixAnchor(trimTail: trimTail, minAnchorLen: 3, maxAnchorLen: 3, isHighConfidence: false) {
+                        matchedEdit = hit
+                        break
+                    }
+                }
+            }
+        }
+
+        // Stage E：均未命中 -> 安全返回 (0, "")，绝不整段复读，并推进 syncedModelText 阻断复读循环
+        let deleteCount = matchedEdit?.deleteCount ?? 0
+        let appendText = matchedEdit?.appendText ?? ""
+
+        // 严格按实际输出的 (deleteCount, appendText) 同步屏幕记录，并推进 syncedModelText 阻断复读循环
+        let keptScreen = Array(screenChars.prefix(screenChars.count - deleteCount))
+        injectedOnScreen = String(keptScreen) + appendText
+        syncedModelText = targetFullText
+        totalDeletedChars += deleteCount
+        totalAppendedChars += appendText.count
+        return (deleteCount, appendText)
     }
 
     /// 收敛最终交付结果：启用流式上屏且屏幕已实写内容时，严格以 `injectedOnScreen` 作为最终 `text`/`charCount`，
     /// 确保客户端按 `charCount` 撤回时绝不多删穿输入框前置老文字；屏幕为空时才回退 `fullText`（`alreadyInjected = false`）。
-    public func resolveFinalOutcome(hasStreamingInjector: Bool) -> SpeechFinalOutcome {
+    public func resolveFinalOutcome(
+        hasStreamingInjector: Bool,
+        durationSeconds: Double = 0.0,
+        chunkCount: Int = 0,
+        rolloverCount: Int = 0
+    ) -> SpeechFinalOutcome {
         let targetFull = fullText
+        let makeDiag: (Int) -> SpeechTurnDiagnostics = { finalCount in
+            SpeechTurnDiagnostics(
+                durationSeconds: durationSeconds,
+                chunkCount: chunkCount,
+                rolloverCount: rolloverCount,
+                engineResetCount: engineResetCount,
+                degradedFallbackCount: degradedFallbackCount,
+                totalDeletedChars: totalDeletedChars,
+                totalAppendedChars: totalAppendedChars,
+                finalCharCount: finalCount
+            )
+        }
         if hasStreamingInjector {
             if !injectedOnScreen.isEmpty {
-                return SpeechFinalOutcome(ok: true, text: injectedOnScreen, alreadyInjected: true)
+                return SpeechFinalOutcome(
+                    ok: true,
+                    text: injectedOnScreen,
+                    alreadyInjected: true,
+                    diagnostics: makeDiag(injectedOnScreen.count)
+                )
             }
             if !targetFull.isEmpty {
-                return SpeechFinalOutcome(ok: true, text: targetFull, alreadyInjected: false)
+                return SpeechFinalOutcome(
+                    ok: true,
+                    text: targetFull,
+                    alreadyInjected: false,
+                    diagnostics: makeDiag(targetFull.count)
+                )
             }
-            return SpeechFinalOutcome(ok: false, text: "", alreadyInjected: false, errorCode: "no_speech", message: "未识别到清晰语音")
+            return SpeechFinalOutcome(
+                ok: false,
+                text: "",
+                alreadyInjected: false,
+                errorCode: "no_speech",
+                message: "未识别到清晰语音",
+                diagnostics: makeDiag(0)
+            )
         }
         if !targetFull.isEmpty {
-            return SpeechFinalOutcome(ok: true, text: targetFull, alreadyInjected: false)
+            return SpeechFinalOutcome(
+                ok: true,
+                text: targetFull,
+                alreadyInjected: false,
+                diagnostics: makeDiag(targetFull.count)
+            )
         }
-        return SpeechFinalOutcome(ok: false, text: "", alreadyInjected: false, errorCode: "no_speech", message: "未识别到清晰语音")
+        return SpeechFinalOutcome(
+            ok: false,
+            text: "",
+            alreadyInjected: false,
+            errorCode: "no_speech",
+            message: "未识别到清晰语音",
+            diagnostics: makeDiag(0)
+        )
     }
 
-    private func shouldTreatAsEngineReset(newText: String, newFirstTimestamp: TimeInterval?) -> Bool {
+    private func shouldTreatAsEngineReset(newText: String, validNewTimestamp: TimeInterval?) -> Bool {
+        // 最高优先级一票否决：只要文本属于同一句话的延续或局部修订，绝不归档重置（彻底消灭时间戳抖动导致的整句翻倍）
+        if isContinuationOrRevision(old: currentSegment, new: newText) {
+            return false
+        }
+
         let hasReliableSameStartTimestamp: Bool
-        if let prevTS = lastFirstSegmentTimestamp, let newTS = newFirstTimestamp {
-            // 1) 首个语音段时间戳倒退或归零：典型 Apple 离线引擎重置信号
+        if let prevTS = lastFirstSegmentTimestamp, prevTS > Self.validTimestampEpsilon, let newTS = validNewTimestamp {
+            // 1) 首个语音段有效时间戳倒退：确属非延续文本且时间倒退 -> 引擎重置
             if newTS + 0.05 < prevTS {
                 return true
             }
-            // 2) 时间戳大幅正向跳跃（>1.5s）且丢失原有前 3 字前缀：典型停顿后重开新段
-            if (newTS - prevTS) > 1.5 && !sharesLeadingPrefix(currentSegment, newText, minChars: 3) {
+            // 2) 有效时间戳大幅正向跳跃（>1.5s）且文本非延续 -> 停顿后重开新段
+            if (newTS - prevTS) > 1.5 {
                 return true
             }
-            // 同起点可靠时间戳（prevTS > 0 && newTS > 0 && 差值 <= 50ms）证明仍属同一句同音词修订
-            hasReliableSameStartTimestamp = (prevTS > 0 && newTS > 0 && abs(newTS - prevTS) <= 0.05)
+            // 同起点可靠时间戳（差值 <= 50ms）证明仍属同一句同音词修订
+            hasReliableSameStartTimestamp = abs(newTS - prevTS) <= 0.05
         } else {
             hasReliableSameStartTimestamp = false
         }
@@ -302,19 +490,77 @@ public struct StreamingSpeechTextTracker {
             return false
         }
 
-        // 3) 无时间戳或时间戳未刷新时的纯文本启发式：旧段 >= 4 字、新段显著变短且既非前缀也不共享前 3 字
+        // 3) 无有效同起点时间戳时的纯文本启发式：旧段 >= 4 字、新段显著变短且非延续
         let oldCount = currentSegment.count
         let newCount = newText.count
         if oldCount >= 4 && newCount < oldCount {
             let droppedEnough = (oldCount - newCount >= 2) && (Double(newCount) <= Double(oldCount) * 0.65 || newCount <= 3)
-            if droppedEnough
-                && !sharesLeadingPrefix(currentSegment, newText, minChars: 3)
-                && !currentSegment.hasPrefix(newText)
-                && !newText.hasPrefix(currentSegment) {
+            if droppedEnough {
                 return true
             }
         }
         return false
+    }
+
+    /// 判断新旧两段文本是否属于同一句话的延续或局部修订（标点插入、首字微调、同音词修订等）
+    private func isContinuationOrRevision(old: String, new: String) -> Bool {
+        if old == new || new.hasPrefix(old) {
+            return true
+        }
+
+        let normOld = normalizedForComparison(old)
+        let normNew = normalizedForComparison(new)
+        guard !normOld.isEmpty, !normNew.isEmpty else {
+            return false
+        }
+        if normOld == normNew || normNew.hasPrefix(normOld) {
+            return true
+        }
+
+        // 前缀缩短须满足高保留比例（减少 <= 2 字或保留 >= 65%），防止长句停顿重置为同首字 1–3 字时漏归档反擦前句
+        if old.hasPrefix(new) || normOld.hasPrefix(normNew) {
+            if (normOld.count - normNew.count) <= 2 || Double(normNew.count) >= Double(normOld.count) * 0.65 {
+                return true
+            }
+        }
+
+        // 仅短句（<= 5 字）允许前 2 字共享视为局部微调，避免长句「我们...」停顿重开「我们...」误跳过重置
+        if max(normOld.count, normNew.count) <= 5 && sharesLeadingPrefix(normOld, normNew, minChars: 2) {
+            return true
+        }
+
+        let shorter = normOld.count <= normNew.count ? normOld : normNew
+        let longer = normOld.count <= normNew.count ? normNew : normOld
+        let lengthRatio = Double(shorter.count) / Double(max(1, longer.count))
+
+        if shorter.count >= 3 && lengthRatio >= 0.55 && longer.contains(shorter) {
+            return true
+        }
+        if shorter.count >= 4 && lengthRatio >= 0.45 {
+            let shortChars = Array(shorter)
+            let totalBigrams = shortChars.count - 1
+            if totalBigrams > 0 {
+                var hits = 0
+                for idx in 0..<totalBigrams {
+                    let bigram = String(shortChars[idx...(idx + 1)])
+                    if longer.contains(bigram) {
+                        hits += 1
+                    }
+                }
+                if Double(hits) / Double(totalBigrams) >= 0.50 {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private func normalizedForComparison(_ text: String) -> String {
+        let extraPunct = CharacterSet(charactersIn: "，。！？；：、（）《》“”‘’—…·,.!?;:'\"()-[]{}<>")
+        let stripSet = CharacterSet.whitespacesAndNewlines
+            .union(.punctuationCharacters)
+            .union(extraPunct)
+        return String(text.unicodeScalars.filter { !stripSet.contains($0) })
     }
 
     private mutating func archiveCurrentSegment() {
@@ -328,10 +574,15 @@ public struct StreamingSpeechTextTracker {
         if committedPrefix.hasSuffix(seg) {
             return
         }
-        // 避免首尾短重叠重复拼接（如前段末尾与新段头部重叠 >= 2 字）
+        // 极端误切兜底：若新归档段完整以已有 committedPrefix 开头，直接用其替换避免整段翻倍
+        if seg.hasPrefix(committedPrefix) {
+            committedPrefix = seg
+            return
+        }
+        // 全量重叠去重（取消 12 字硬截断，上限 256 字）
         let prefixChars = Array(committedPrefix)
         let segChars = Array(seg)
-        let maxOverlap = min(min(prefixChars.count, segChars.count), 12)
+        let maxOverlap = min(min(prefixChars.count, segChars.count), 256)
         var overlap = 0
         if maxOverlap >= 2 {
             for len in stride(from: maxOverlap, through: 2, by: -1) {
@@ -344,15 +595,27 @@ public struct StreamingSpeechTextTracker {
         committedPrefix += String(segChars.dropFirst(overlap))
     }
 
+    private func lastMatchIndex(of needle: ArraySlice<Character>, in haystack: [Character]) -> Int? {
+        let nLen = needle.count
+        let hLen = haystack.count
+        guard nLen > 0, hLen >= nLen else { return nil }
+        for start in stride(from: hLen - nLen, through: 0, by: -1) {
+            if haystack[start..<(start + nLen)].elementsEqual(needle) {
+                return start
+            }
+        }
+        return nil
+    }
+
     private func sharesLeadingPrefix(_ a: String, _ b: String, minChars: Int) -> Bool {
         let aChars = Array(a)
         let bChars = Array(b)
-        let checkLen = min(minChars, min(aChars.count, bChars.count))
-        guard checkLen > 0 else { return false }
-        if aChars.count >= minChars && bChars.count >= minChars {
-            return aChars.prefix(minChars).elementsEqual(bChars.prefix(minChars))
+        guard aChars.count >= minChars, bChars.count >= minChars else {
+            let checkLen = min(minChars, min(aChars.count, bChars.count))
+            guard checkLen > 0 else { return false }
+            return aChars.prefix(checkLen).elementsEqual(bChars.prefix(checkLen))
         }
-        return aChars.prefix(checkLen).elementsEqual(bChars.prefix(checkLen))
+        return aChars.prefix(minChars).elementsEqual(bChars.prefix(minChars))
     }
 
     private func commonPrefixLength(_ a: [Character], _ b: [Character]) -> Int {
@@ -484,13 +747,15 @@ public struct SpeechFinalOutcome: Equatable, Sendable {
     public let alreadyInjected: Bool
     public let errorCode: String?
     public let message: String?
+    public let diagnostics: SpeechTurnDiagnostics?
 
     public init(
         ok: Bool,
         text: String,
         alreadyInjected: Bool = false,
         errorCode: String? = nil,
-        message: String? = nil
+        message: String? = nil,
+        diagnostics: SpeechTurnDiagnostics? = nil
     ) {
         self.ok = ok
         self.text = text
@@ -498,6 +763,7 @@ public struct SpeechFinalOutcome: Equatable, Sendable {
         self.alreadyInjected = alreadyInjected
         self.errorCode = errorCode
         self.message = message
+        self.diagnostics = diagnostics
     }
 }
 
@@ -511,6 +777,7 @@ public final class LocalSpeechRecognizer: @unchecked Sendable {
     private var activeTurnId: String?
     private var activeSampleRate: Int = 16000
     private var activeChannels: Int = 1
+    private var receivedChunkCount: Int = 0
     private var rolloverPolicy = SpeechLifecycleRolloverPolicy()
     private var requestGeneration: UInt64 = 0
     private var chunkQueue = OrderedPCMChunkQueue()
@@ -654,6 +921,7 @@ public final class LocalSpeechRecognizer: @unchecked Sendable {
             self.activeTurnId = turnId
             self.activeSampleRate = sampleRate
             self.activeChannels = channels
+            self.receivedChunkCount = 0
             self.rolloverPolicy.reset()
             self.chunkQueue.reset()
             self.textTracker.reset()
@@ -877,6 +1145,7 @@ public final class LocalSpeechRecognizer: @unchecked Sendable {
             emitIncrementalEditLocked(turnId: turnId, targetFullText: preRolloverText)
         }
         textTracker.commitCurrentSegmentForRollover()
+        lastPartialPushedText = textTracker.fullText
         rolloverPolicy.markRolloverStarted()
 
         let oldReq = recognitionRequest
@@ -907,7 +1176,12 @@ public final class LocalSpeechRecognizer: @unchecked Sendable {
         if !finalText.isEmpty {
             emitIncrementalEditLocked(turnId: turnId, targetFullText: finalText)
         }
-        let outcome = textTracker.resolveFinalOutcome(hasStreamingInjector: hasStreamingInjector)
+        let outcome = textTracker.resolveFinalOutcome(
+            hasStreamingInjector: hasStreamingInjector,
+            durationSeconds: rolloverPolicy.accumulatedDurationSeconds,
+            chunkCount: receivedChunkCount,
+            rolloverCount: rolloverPolicy.rolloverCount
+        )
         completeActiveSessionLocked(turnId: turnId, outcome: outcome)
     }
 
@@ -923,6 +1197,7 @@ public final class LocalSpeechRecognizer: @unchecked Sendable {
                 sampleRate: activeSampleRate,
                 channels: activeChannels
             )
+            receivedChunkCount += 1
             request.append(decoded.buffer)
             switch rolloverPolicy.noteAudioDuration(
                 decoded.durationSeconds,
@@ -1001,6 +1276,7 @@ public final class LocalSpeechRecognizer: @unchecked Sendable {
         let task = recognitionTask
         requestGeneration &+= 1
         activeTurnId = nil
+        receivedChunkCount = 0
         rolloverPolicy.reset()
         chunkQueue.reset()
         textTracker.reset()
