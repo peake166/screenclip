@@ -749,6 +749,84 @@ private func testStandbyConfigArgsAndPanelStates() {
     )
 }
 
+@MainActor
+private func testColdStartRestoreAndStandbyDecoupling() {
+    let dir = makeTempDir("sc-coldstart-decouple")
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let restoreFile = dir.appendingPathComponent("remote-restore-state.json")
+    let store = RemoteRestoreStateStore(fileURL: restoreFile)
+    let baseline = RemoteRestoreBaseline(
+        displayID: 3,
+        originalMode: RemoteDisplayModeSpec(width: 1920, height: 1080, pixelWidth: 3840, pixelHeight: 2160, refreshRate: 120.0, isHiDPI: true),
+        originalDDCBrightness: 55,
+        standbyMode: .off
+    )
+    expect((try? store.recordBaselineIfAbsent(baseline))?.created == true, "冷启动测试应成功写入残留基线")
+    expect(store.pendingColdStartBaseline() != nil, "冷启动应检测到 pendingColdStartBaseline")
+
+    // 1) 存在残留基线 + lightweightStandbyEnabled=true + 分辨率与 DDC 均成功：清基线且仍自动拉起待命（不再互斥）
+    let okPlan = RemoteControlCoordinator.planColdStartAfterRestore(
+        hadPendingBaseline: true,
+        resolutionRestoredOK: true,
+        ddcRestoredOK: true,
+        lightweightStandbyEnabled: true,
+        helperExecutableAvailable: true
+    )
+    expect(okPlan.shouldClearBaseline, "冷启动分辨率与 DDC 均确认成功时应清理残留基线")
+    expect(okPlan.shouldLaunchLightweightStandby, "冷启动命中残留基线并恢复后，仍必须按 lightweightStandbyEnabled 自动拉起零紫点待命")
+
+    // 2) 存在残留基线 + DDC 还原失败：严守 GREEN_LOCK-1 保留基线不误删，同时仍自动拉起零紫点待命防外网失联
+    let ddcFailPlan = RemoteControlCoordinator.planColdStartAfterRestore(
+        hadPendingBaseline: true,
+        resolutionRestoredOK: true,
+        ddcRestoredOK: false,
+        lightweightStandbyEnabled: true,
+        helperExecutableAvailable: true
+    )
+    expect(!ddcFailPlan.shouldClearBaseline, "DDC 还原失败时严守 GREEN_LOCK-1 绝不可误删磁盘基线")
+    expect(ddcFailPlan.shouldLaunchLightweightStandby, "DDC 还原失败保留基线期间，仍应拉起零紫点待命避免崩溃重启后外网失联")
+    if ddcFailPlan.shouldClearBaseline {
+        store.clear()
+    }
+    expect(FileManager.default.fileExists(atPath: restoreFile.path), "模拟 DDC 失败后磁盘上的 remote-restore-state.json 必须依然存在")
+
+    // 3) 分辨率还原失败同样绝不可误删基线
+    let resFailPlan = RemoteControlCoordinator.planColdStartAfterRestore(
+        hadPendingBaseline: true,
+        resolutionRestoredOK: false,
+        ddcRestoredOK: true,
+        lightweightStandbyEnabled: true,
+        helperExecutableAvailable: true
+    )
+    expect(!resFailPlan.shouldClearBaseline, "分辨率还原失败时严禁删除基线")
+    expect(resFailPlan.shouldLaunchLightweightStandby, "分辨率还原失败时仍可拉起零紫点待命")
+
+    // 4) 最终全部确认成功后再清理磁盘基线
+    if okPlan.shouldClearBaseline {
+        store.clear()
+    }
+    expect(!FileManager.default.fileExists(atPath: restoreFile.path), "确认还原成功并清理后磁盘基线应被移除")
+
+    // 5) 未开启待命或缺少 Helper 时不拉起待命
+    let disabledPlan = RemoteControlCoordinator.planColdStartAfterRestore(
+        hadPendingBaseline: false,
+        resolutionRestoredOK: true,
+        ddcRestoredOK: true,
+        lightweightStandbyEnabled: false,
+        helperExecutableAvailable: true
+    )
+    expect(!disabledPlan.shouldLaunchLightweightStandby, "未开启 lightweightStandbyEnabled 时不应自动拉起待命")
+    let missingHelperPlan = RemoteControlCoordinator.planColdStartAfterRestore(
+        hadPendingBaseline: true,
+        resolutionRestoredOK: true,
+        ddcRestoredOK: true,
+        lightweightStandbyEnabled: true,
+        helperExecutableAvailable: false
+    )
+    expect(!missingHelperPlan.shouldLaunchLightweightStandby, "未找到 Helper 可执行文件时不应尝试拉起待命")
+}
+
 // MARK: - 测试入口
 
 @main
@@ -764,6 +842,7 @@ struct RemoteControlTestRunner {
             testStaticArchitectureGuardrails()
             testHostDDCSingleChannelAndVerify()
             testStandbyConfigArgsAndPanelStates()
+            testColdStartRestoreAndStandbyDecoupling()
 
             if failureCount > 0 {
                 fputs("RemoteControlTests FAILED: \(failureCount)/\(assertionCount) assertions failed.\n", stderr)

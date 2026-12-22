@@ -3259,6 +3259,61 @@ func testLongSpeechDeduplicationAndDiagnosticsRegression() {
     }
 }
 
+func testVoiceChunkInactivityWatchdogAndSourceIPAllowlist() {
+    // 1) 20 秒无新音频分片自动收尾看门狗（防 5G 断网后 _isSessionActive 永远为 true 旁路自动锁屏）
+    let recognizer = LocalSpeechRecognizer()
+    expectEqual(recognizer.chunkInactivityTimeoutSeconds, 20.0, "默认语音无分片自动收尾超时必须为 20.0 秒")
+
+    recognizer.chunkInactivityTimeoutSeconds = 0.18
+    recognizer.startSimulatedSessionForTesting(id: "turn-watchdog-1")
+    expectEqual(recognizer.isSessionActive, true, "启动语音会话后 isSessionActive 必须为 true")
+
+    // 100ms 时喂入一片新 PCM 分片刷新计时器 -> 再过 100ms（总 200ms > 180ms）仍应保持活跃
+    usleep(100_000)
+    recognizer.appendRawPCMChunk(id: "turn-watchdog-1", seq: 0, pcmData: Data(repeating: 0, count: 320))
+    usleep(100_000)
+    expectEqual(recognizer.isSessionActive, true, "收到新音频分片后看门狗应重置续命，绝不误中断正在说的话")
+
+    // 停止发分片超过 180ms 后，看门狗必须自动收尾并将 isSessionActive 归 false
+    usleep(260_000)
+    expectEqual(recognizer.isSessionActive, false, "无新分片超时后看门狗必须自动收尾并将 isSessionActive 置为 false")
+    recognizer.cancelActiveSession()
+
+    // 2) 19450 极简来源 IP 白名单正反例全覆盖
+    let allowedIPs = [
+        "127.0.0.1",
+        "::1",
+        "192.168.1.10",
+        "10.0.0.5",
+        "172.20.10.2",
+        "100.64.10.20",
+        "::ffff:100.64.10.20",
+        "::ffff:192.168.1.5",
+        "fd7a:115c:a1e0::1",
+        "fe80::1%en0",
+        "169.254.12.34"
+    ]
+    for ip in allowedIPs {
+        expect(CompanionNetworkHelper.isAllowedCompanionSourceIP(ip), "受信任来源 IP 必须放行：\(ip)")
+    }
+
+    let blockedIPs = [
+        "2606:4700:4700::1111",
+        "2001:4860::8888",
+        "8.8.8.8",
+        "1.1.1.1",
+        "100.63.255.255",
+        "100.128.0.1",
+        "::ffff:8.8.8.8",
+        "fd12:3456:789a::1",
+        "",
+        "not-an-ip"
+    ]
+    for ip in blockedIPs {
+        expect(!CompanionNetworkHelper.isAllowedCompanionSourceIP(ip), "公网或非法来源 IP 必须拒绝：\(ip)")
+    }
+}
+
 // MARK: - 入口执行
 
 @main
@@ -3285,6 +3340,7 @@ struct HelperCoreTestsMain {
         testStreamingSpeechTextTrackerAndLongVoice()
         testIdleAutoDisconnectFallbackWatchdog()
         testLongSpeechDeduplicationAndDiagnosticsRegression()
+        testVoiceChunkInactivityWatchdogAndSourceIPAllowlist()
 
         print("HelperCoreTests completed: \(totalAssertions - failedAssertions)/\(totalAssertions) assertions passed (failed: \(failedAssertions))")
         exit(failedAssertions == 0 ? 0 : 1)

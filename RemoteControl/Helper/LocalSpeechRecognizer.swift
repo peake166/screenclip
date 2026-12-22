@@ -772,6 +772,8 @@ public final class LocalSpeechRecognizer: @unchecked Sendable {
     private let partialThrottleInterval: TimeInterval = 0.18
     private let partialTrailingFlushDelay: TimeInterval = 0.20
     private let finalizeFallbackSeconds: TimeInterval = 2.5
+    /// 20 秒无新音频分片自动收尾看门狗（防 5G 断网后 /api/voice/end 永不到达导致永久旁路 Mac 自动锁屏）
+    public var chunkInactivityTimeoutSeconds: TimeInterval = 20.0
 
     // 以下会话状态全部严格只在 speechQueue 上读写
     private var activeTurnId: String?
@@ -791,6 +793,7 @@ public final class LocalSpeechRecognizer: @unchecked Sendable {
     private var finalizeFallbackTimer: DispatchSourceTimer?
     private var partialTrailingFlushTimer: DispatchSourceTimer?
     private var errorRolloverBackoffTimer: DispatchSourceTimer?
+    private var chunkInactivityTimer: DispatchSourceTimer?
 
     // 独立轻量叶子锁暴露活跃语音录音态，绝不通过 speechQueue.sync 读取以防死锁
     private let sessionActiveLock = NSLock()
@@ -824,6 +827,7 @@ public final class LocalSpeechRecognizer: @unchecked Sendable {
         finalizeFallbackTimer?.cancel()
         partialTrailingFlushTimer?.cancel()
         errorRolloverBackoffTimer?.cancel()
+        chunkInactivityTimer?.cancel()
         recognitionRequest?.endAudio()
         recognitionTask?.cancel()
     }
@@ -932,7 +936,21 @@ public final class LocalSpeechRecognizer: @unchecked Sendable {
             self.activeRecognizer = recognizer
 
             self.attachNewRecognitionTaskLocked(turnId: turnId, recognizer: recognizer)
+            self.armOrResetChunkInactivityTimerLocked(turnId: turnId)
             onStarted?(true, nil, nil)
+        }
+    }
+
+    /// 仅用于无语音权限的离线单测：在 speechQueue 上启动受控模拟会话并激活真实无分片超时看门狗
+    public func startSimulatedSessionForTesting(id: String) {
+        let turnId = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !turnId.isEmpty else { return }
+        speechQueue.sync {
+            self.cleanupActiveSessionLocked(cancelTask: true, resolveWaitersAsCancelled: true)
+            self.activeTurnId = turnId
+            self.hasAudioEnded = false
+            self.setSessionActiveFlag(true)
+            self.armOrResetChunkInactivityTimerLocked(turnId: turnId)
         }
     }
 
@@ -942,6 +960,7 @@ public final class LocalSpeechRecognizer: @unchecked Sendable {
         speechQueue.async { [weak self] in
             guard let self else { return }
             guard self.activeTurnId == id, !self.hasAudioEnded else { return }
+            self.armOrResetChunkInactivityTimerLocked(turnId: id)
             let orderedChunks = self.chunkQueue.enqueue(seq: seq, data: pcmData)
             for chunk in orderedChunks {
                 self.feedRawPCMChunkLocked(id: id, data: chunk)
@@ -1134,6 +1153,26 @@ public final class LocalSpeechRecognizer: @unchecked Sendable {
         errorRolloverBackoffTimer = nil
     }
 
+    private func armOrResetChunkInactivityTimerLocked(turnId: String) {
+        cancelChunkInactivityTimerLocked()
+        let timeout = max(0.05, chunkInactivityTimeoutSeconds)
+        let timer = DispatchSource.makeTimerSource(queue: speechQueue)
+        timer.schedule(deadline: .now() + timeout)
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.cancelChunkInactivityTimerLocked()
+            guard self.activeTurnId == turnId, !self.hasAudioEnded else { return }
+            self.endSessionLocked(id: turnId)
+        }
+        chunkInactivityTimer = timer
+        timer.resume()
+    }
+
+    private func cancelChunkInactivityTimerLocked() {
+        chunkInactivityTimer?.cancel()
+        chunkInactivityTimer = nil
+    }
+
     private func rolloverRecognitionRequestLocked(turnId: String) {
         guard activeTurnId == turnId, !hasAudioEnded, let recognizer = activeRecognizer else { return }
         cancelPartialTrailingFlushTimerLocked()
@@ -1218,11 +1257,12 @@ public final class LocalSpeechRecognizer: @unchecked Sendable {
 
     private func endSessionLocked(id: String) {
         guard activeTurnId == id, !hasAudioEnded else { return }
-        // 先置 hasAudioEnded = true 并取消节流/退避定时器，彻底杜绝尾包冲刷期间触发切段或重入 endSessionLocked
+        // 先置 hasAudioEnded = true 并取消节流/退避/无分片看门狗定时器，彻底杜绝尾包冲刷期间触发切段或重入 endSessionLocked
         hasAudioEnded = true
         setSessionActiveFlag(false)
         cancelPartialTrailingFlushTimerLocked()
         cancelErrorRolloverBackoffTimerLocked()
+        cancelChunkInactivityTimerLocked()
 
         // 结束收音前按序冲刷残留尾包（allowLifecycleTransition: false 绝不扔掉尾包切空请求）
         let tailChunks = chunkQueue.flushRemainingInOrder()
@@ -1270,6 +1310,7 @@ public final class LocalSpeechRecognizer: @unchecked Sendable {
         finalizeFallbackTimer = nil
         cancelPartialTrailingFlushTimerLocked()
         cancelErrorRolloverBackoffTimerLocked()
+        cancelChunkInactivityTimerLocked()
 
         let oldTurn = activeTurnId
         let req = recognitionRequest

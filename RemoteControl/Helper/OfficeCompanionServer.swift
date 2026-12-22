@@ -83,6 +83,61 @@ public enum CompanionNetworkHelper {
         return parts[0] == 100 && (64...127).contains(parts[1])
     }
 
+    /// 19450 伴随服务极简来源 IP 白名单：仅放行 Loopback、RFC1918 局域网、Tailscale CGNAT/ULA 与链路本地；
+    /// 其余全部公网 IPv4 / 公网 IPv6 一律拒绝，防止公网扫描打爆鉴权限流配额。
+    public static func isAllowedCompanionSourceIP(_ rawIP: String) -> Bool {
+        let trimmed = rawIP.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let noScope = trimmed.split(separator: "%", maxSplits: 1).first.map(String.init) ?? trimmed
+        let lower = noScope.lowercased()
+        let candidate = lower.hasPrefix("::ffff:") ? String(lower.dropFirst(7)) : lower
+
+        // 1) IPv4 校验（POSIX inet_pton 严格校验合法 4 字节）
+        var v4 = in_addr()
+        if candidate.withCString({ inet_pton(AF_INET, $0, &v4) }) == 1 {
+            let bytes = withUnsafeBytes(of: v4.s_addr) { Array($0) }
+            guard bytes.count == 4 else { return false }
+            return isAllowedIPv4Bytes(bytes[0], bytes[1], bytes[2], bytes[3])
+        }
+
+        // 2) IPv6 校验（自动兼容缩写、展开及十六进制 IPv4-mapped 形式）
+        var v6 = in6_addr()
+        if lower.withCString({ inet_pton(AF_INET6, $0, &v6) }) == 1 {
+            let b = withUnsafeBytes(of: v6) { Array($0) }
+            guard b.count == 16 else { return false }
+            // IPv4-mapped IPv6 (::ffff:a.b.c.d)
+            if b[0..<10].allSatisfy({ $0 == 0 }) && b[10] == 0xFF && b[11] == 0xFF {
+                return isAllowedIPv4Bytes(b[12], b[13], b[14], b[15])
+            }
+            // Loopback ::1
+            if b[0..<15].allSatisfy({ $0 == 0 }) && b[15] == 1 {
+                return true
+            }
+            // Tailscale IPv6 ULA: fd7a:115c:a1e0::/48
+            if b[0] == 0xFD && b[1] == 0x7A && b[2] == 0x11 && b[3] == 0x5C && b[4] == 0xA1 && b[5] == 0xE0 {
+                return true
+            }
+            // Link-local: fe80::/10
+            if b[0] == 0xFE && (b[1] & 0xC0) == 0x80 {
+                return true
+            }
+            return false
+        }
+
+        return false
+    }
+
+    private static func isAllowedIPv4Bytes(_ b0: UInt8, _ b1: UInt8, _ b2: UInt8, _ b3: UInt8) -> Bool {
+        _ = (b2, b3)
+        if b0 == 127 { return true }                          // 127.0.0.0/8 Loopback
+        if b0 == 10 { return true }                           // 10.0.0.0/8 RFC1918
+        if b0 == 172 && (16...31).contains(b1) { return true } // 172.16.0.0/12 RFC1918
+        if b0 == 192 && b1 == 168 { return true }             // 192.168.0.0/16 RFC1918
+        if b0 == 100 && (64...127).contains(b1) { return true } // 100.64.0.0/10 Tailscale CGNAT
+        if b0 == 169 && b1 == 254 { return true }             // 169.254.0.0/16 Link-local
+        return false
+    }
+
     /// 自动探测 en0/en1 非临时全局单播 IPv6（2xxx:/3xxx:，仅内存返回，绝不写入日志）
     public static func detectPublicGlobalIPv6() -> String? {
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
@@ -2829,7 +2884,40 @@ public final class OfficeCompanionServer {
         let body: Data
     }
 
+    private static func extractRemoteIP(from endpoint: NWEndpoint) -> String? {
+        guard case .hostPort(let host, _) = endpoint else { return nil }
+        switch host {
+        case .ipv4(let v4):
+            var addr = in_addr()
+            let raw = v4.rawValue
+            guard raw.count == MemoryLayout<in_addr>.size else { return v4.debugDescription }
+            _ = withUnsafeMutableBytes(of: &addr) { raw.copyBytes(to: $0) }
+            var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            guard inet_ntop(AF_INET, &addr, &buf, socklen_t(buf.count)) != nil else { return v4.debugDescription }
+            return String(cString: buf)
+        case .ipv6(let v6):
+            var addr = in6_addr()
+            let raw = v6.rawValue
+            guard raw.count == MemoryLayout<in6_addr>.size else { return v6.debugDescription }
+            _ = withUnsafeMutableBytes(of: &addr) { raw.copyBytes(to: $0) }
+            var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+            guard inet_ntop(AF_INET6, &addr, &buf, socklen_t(buf.count)) != nil else { return v6.debugDescription }
+            return String(cString: buf)
+        case .name(let hostname, _):
+            return hostname
+        @unknown default:
+            return nil
+        }
+    }
+
     private func handleConnection(_ conn: NWConnection) {
+        if let remoteIP = Self.extractRemoteIP(from: conn.endpoint),
+           !CompanionNetworkHelper.isAllowedCompanionSourceIP(remoteIP) {
+            // 仅记录脱敏拒收事件（绝不打印完整公网 IP），直接断连且不消耗鉴权限流配额
+            appendSanitizedLog("REJECT_UNTRUSTED_SOURCE")
+            conn.cancel()
+            return
+        }
         conn.start(queue: serverQueue)
         receiveHTTPMessage(on: conn, buffer: Data())
     }

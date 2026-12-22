@@ -213,7 +213,29 @@ public final class RemoteControlCoordinator: NSObject {
         return item
     }
 
-    /// App 启动时调用：仅检查并自动恢复异常中断残留的显示/DDC 基线，平时 0 Helper、0 Sunshine、0 紫点
+    /// 冷启动恢复后决策结构（纯可测：残留基线恢复与零紫点待命自动拉起解耦，DDC/分辨率失败严守 GREEN_LOCK-1 保留基线）
+    public struct ColdStartLaunchPlan: Equatable {
+        public let shouldClearBaseline: Bool
+        public let shouldLaunchLightweightStandby: Bool
+    }
+
+    nonisolated public static func planColdStartAfterRestore(
+        hadPendingBaseline: Bool,
+        resolutionRestoredOK: Bool,
+        ddcRestoredOK: Bool,
+        lightweightStandbyEnabled: Bool,
+        helperExecutableAvailable: Bool
+    ) -> ColdStartLaunchPlan {
+        let shouldClear = hadPendingBaseline && resolutionRestoredOK && ddcRestoredOK
+        let shouldLaunch = lightweightStandbyEnabled && helperExecutableAvailable
+        return ColdStartLaunchPlan(
+            shouldClearBaseline: shouldClear,
+            shouldLaunchLightweightStandby: shouldLaunch
+        )
+    }
+
+    /// App 启动时调用：先检查并自动恢复异常中断残留的显示/DDC 基线（仅全部确认成功才清基线），
+    /// 随后仍按 lightweightStandbyEnabled 自动静默恢复零紫点待命，防止崩溃重启后外网失联。
     public func startOnLaunch() {
         // 先兜底清理上次意外崩溃可能遗留的托管 Sunshine 进程
         DispatchQueue.global(qos: .utility).async {
@@ -222,15 +244,42 @@ public final class RemoteControlCoordinator: NSObject {
 
         if let pending = restoreStore.pendingColdStartBaseline() {
             logger.notice("Cold start detected residual remote-restore-state.json; restoring display \(pending.displayID)")
-            restoreDisplayAndDDC(baseline: pending, synchronously: false)
             powerAssertions.releaseAll()
-            restoreStore.clear()
             config.standbyMode = .off
             try? configStore.save(config)
-            onShowToast?("已自动还原上次异常中断前的显示与亮度设置")
-        } else if config.lightweightStandbyEnabled, resolveHelperExecutableURL() != nil {
-            // 用户主动开启过「零紫点远控待命」时，冷启动自动静默恢复待命（0 录屏、0 紫点、不弹面板）
-            launchHelperProcess(asLightweightStandby: true, openPanel: false)
+
+            restoreDisplayAndDDC(baseline: pending, synchronously: false) { [weak self] resolutionOK, ddcOK in
+                guard let self else { return }
+                let plan = Self.planColdStartAfterRestore(
+                    hadPendingBaseline: true,
+                    resolutionRestoredOK: resolutionOK,
+                    ddcRestoredOK: ddcOK,
+                    lightweightStandbyEnabled: self.config.lightweightStandbyEnabled,
+                    helperExecutableAvailable: self.resolveHelperExecutableURL() != nil
+                )
+                if plan.shouldClearBaseline {
+                    self.restoreStore.clear()
+                    self.onShowToast?("已自动还原上次异常中断前的显示与亮度设置")
+                } else {
+                    self.logger.warning("Cold start restore incomplete (resolutionOK=\(resolutionOK), ddcOK=\(ddcOK)); keeping baseline per GREEN_LOCK-1")
+                }
+                if plan.shouldLaunchLightweightStandby && self.helperProcess == nil {
+                    self.launchHelperProcess(asLightweightStandby: true, openPanel: false)
+                }
+                self.refreshUIState()
+            }
+        } else {
+            let plan = Self.planColdStartAfterRestore(
+                hadPendingBaseline: false,
+                resolutionRestoredOK: true,
+                ddcRestoredOK: true,
+                lightweightStandbyEnabled: config.lightweightStandbyEnabled,
+                helperExecutableAvailable: resolveHelperExecutableURL() != nil
+            )
+            if plan.shouldLaunchLightweightStandby && helperProcess == nil {
+                // 用户主动开启过「零紫点远控待命」时，冷启动自动静默恢复待命（0 录屏、0 紫点、不弹面板）
+                launchHelperProcess(asLightweightStandby: true, openPanel: false)
+            }
         }
         refreshUIState()
     }
@@ -970,16 +1019,24 @@ public final class RemoteControlCoordinator: NSObject {
         }
     }
 
-    private func restoreDisplayAndDDC(baseline: RemoteRestoreBaseline, synchronously: Bool) {
+    private func restoreDisplayAndDDC(
+        baseline: RemoteRestoreBaseline,
+        synchronously: Bool,
+        completion: ((_ resolutionOK: Bool, _ ddcOK: Bool) -> Void)? = nil
+    ) {
         let modeResult = HostDisplaySnapshotter.restoreModeDetailed(
             displayID: baseline.displayID,
             spec: baseline.originalMode
         )
+        let resolutionOK = (modeResult != .failed)
         let didSwitchMode = (modeResult == .switched)
-        guard let brightness = baseline.originalDDCBrightness else { return }
+        guard let brightness = baseline.originalDDCBrightness else {
+            completion?(resolutionOK, true)
+            return
+        }
 
         if synchronously {
-            _ = ddc.restoreDisplayDDC(
+            let ddcOK = ddc.restoreDisplayDDC(
                 brightness: brightness,
                 didSwitchMode: didSwitchMode
             )
@@ -988,9 +1045,10 @@ public final class RemoteControlCoordinator: NSObject {
                 object: nil,
                 userInfo: ["brightness": brightness]
             )
+            completion?(resolutionOK, ddcOK)
         } else {
             ddcQueue.async { [ddc] in
-                _ = ddc.restoreDisplayDDC(
+                let ddcOK = ddc.restoreDisplayDDC(
                     brightness: brightness,
                     didSwitchMode: didSwitchMode
                 )
@@ -1000,6 +1058,7 @@ public final class RemoteControlCoordinator: NSObject {
                         object: nil,
                         userInfo: ["brightness": brightness]
                     )
+                    completion?(resolutionOK, ddcOK)
                 }
             }
         }

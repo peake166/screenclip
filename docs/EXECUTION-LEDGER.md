@@ -385,3 +385,34 @@
   - **已实测 `pass`**：纯 5G 经 Tailscale IPv6 P2P 直连远控、切屏与断开归位；今早 `08:52` 一轮 `37.2s` 长语音通过新版脱敏日志实证 `degrades=0, chars=78`；
   - **保持 `unverified`**：60–180s 跨 45s 滚动切段极端长语音与复杂停顿实测、无操作 10 分钟自动退控锁屏全流程与方案 B 开启 Mac 声音同步真机听感。
 - `L6（7 天长期运行与每周续签观察）`：**`unverified`**
+
+
+---
+
+## 四维盲审精简 4 项收尾防翻车修复与双端终版交付（`2026-12-22 17:32`）
+
+### 1. 四维盲审与去过度设计收敛
+- 红队（`c894af85`）、蓝队（`a5196f68`）、绿队（`c28486a2`）对现役三仓含外网 5G / Tailscale 链路执行独立并行盲审，紫队剔除 6 项过度设计（不改 HTTP Keep-Alive/并发语音传输、不做 64 桶限流与全量 TLS、不加 Mac Tailscale 面板卡片、不加串流内码率热切与首页横幅、不增脚本落盘状态文件），仅保留 4 项低侵入高价值修复，双仓并行实施并经 `independent-reviewer`（`16968684`）3 轮审结闭合 `B1`（单测示例 IP 脱敏）、`B2 / B2-r1`（`SerialVoiceUploadQueue` 单消费者 + 单原子锁消除 TOCTOU + `DrainResumeGuard` 真 5 秒硬超时）与 `N1`（`resign_usb.sh` 暂存逐条 `flush`），裁决双仓 **`L1–L3 pass`**。
+
+### 2. 双仓实际改动摘要（Sunshine 仓与 `personal-agents` 零改动）
+1. **Mac 仓 `<workspace>/screenclip`（5 文件）**：
+   - `LocalSpeechRecognizer.swift`：新增默认 `20s` 无新音频分片自动收尾看门狗（杜绝 5G 说话断网永久旁路 Mac 二道自动锁屏）；
+   - `RemoteControlCoordinator.swift`：解除冷启动残留基线恢复与零紫点待命自启互斥（`else if` 拆独立逻辑），并改为分辨率与 DDC 均确认成功后再清磁盘基线（失败严守 `GREEN_LOCK-1` 保留基线且照常拉起待命）；
+   - `OfficeCompanionServer.swift`：`CompanionNetworkHelper.isAllowedCompanionSourceIP`（POSIX `inet_pton` 仅放行 Loopback / RFC1918 / Tailscale `100.64.0.0/10` & `fd7a:115c:a1e0::/48` / 链路本地），`19450` 入口鉴权前直接拒收公网来源、不占限流配额、仅记脱敏 `REJECT_UNTRUSTED_SOURCE`；
+   - `HelperCoreTests.swift`（增至 **`770/770`**）与 `RemoteControlTests.swift`（增至 **`298/298`**）。
+2. **iOS 仓 `<workspace>/screenclip-mobile`（6 文件）**：
+   - `OfficeVoiceStreamer.swift`：`SerialVoiceUploadQueue` 重构为单消费者 + 单原子锁 + `DrainResumeGuard` 真 `5.0s` 硬超时，防 5G 弱网停录无限卡死 `.finalizing`；
+   - `resign_usb.sh`：优先锁定 `com.screenclip.remote.office.*` 专属 Team、自动清理失效 `OpenSSL.xcframework` 临时缓存、暂存旧描述文件（逐条落盘 + `trap` 失败自动还原）强制刷新 7 天有效期并校验打印剩余小时数；
+   - `OfficePassthroughOverlay.swift`：语音球 `.preparing` 准备期淡蓝转圈，仅 `.recording` 开麦震动后亮红灯脉冲（保持极简 2 键胶囊与首页不动）；
+   - `StreamFrameViewController.m`、`OfficeSettingsView.swift`、`OfficeProvisionMonitor.swift`：5G 断流按线路提示检查 Tailscale，设置页补 `Tailscale 100.x`，清零旧 `AltStore` 文案。
+
+### 3. 同版 L4 验证与双端现役部署实证
+- **Mac 端**：`-warnings-as-errors` `HelperCoreTests 770/770`、`RemoteControlTests 298/298`、远控版严签与 `--companion-self-check` 全绿、公版 `./build.sh` 纯净无 Helper / 无 Speech plist、隐私扫描 0 命中；现役 `/Applications/截图助手.app` 已平滑原子热更（Helper SHA-256 与远控构建一致，`PID 45914 / 45923`，`GET /api/status 200` 全权限就绪）；实测公网 IPv6 访问 `19450` 被入口即刻拒收并记录 `REJECT_UNTRUSTED_SOURCE`。
+- **iOS 端**：无签名 Release `0 error / 0 warning`、`resign_usb.sh` 实机全链路一次跑通（暂存 1 份旧描述文件强制拉新 7 天、`剩余=168.0h` 至 `2026-12-29 17:31 CST` 并覆盖安装至 `iPhone 16`）；两仓全量 diff 隐私扫描 `0` 命中。
+
+### 4. 当前分层四态裁决（最终收尾状态）
+- `L1–L4（双仓源码审核、770/770 + 298/298 与 iOS Release 全测、Mac 热更与 19450 公网拒收实测、iOS 真机装机续满 168h、双仓推送）`：**`pass`**
+- `L5（真机端到端体验）`：
+  - **已实测 `pass`**：纯 5G Tailscale IPv6 P2P 真直连远控、切屏与断开归位、19450 入口拒收公网 IPv6、`resign_usb.sh` 实机强制刷新 168h 覆盖装机；
+  - **保持 `unverified`（留待日常使用自然观察）**：5G 弱网说话断网触发 20s 静默收尾与 5s 硬超时、Mac 断电冷启动自动恢复待命、60–180s 跨切段极端长语音、10 分钟无操作自动锁屏、方案 B 声音同步真机听感。
+- `L6（7 天长期运行与每周续签观察）`：**`unverified`**
