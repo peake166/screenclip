@@ -441,6 +441,15 @@ public final class InputInjector {
         }
     }
 
+    /// 异步等待当前已入队的全部键鼠/语音退格与字符注入在串行队列上执行完毕（零阻塞死锁）
+    public func drainPendingEventsAsync() async {
+        await withCheckedContinuation { cont in
+            queue.async {
+                cont.resume()
+            }
+        }
+    }
+
     // MARK: - 键盘事件与快捷键注入
 
     /// 处理按下/抬起/单击键盘事件；高危系统电源/锁屏键直接拦截，命中 ⇧⌘V 优先委托主进程 IPC 内部直调。

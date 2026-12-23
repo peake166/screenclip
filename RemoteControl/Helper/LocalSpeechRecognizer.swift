@@ -736,6 +736,13 @@ public struct SpeechLifecycleRolloverPolicy {
         currentRequestDurationSeconds = 0.0
         currentSegmentProducedText = false
     }
+
+    /// 光标移动重锚定：保留整轮 180s 累计时长与滚动配额，仅复位当前单段计时与状态
+    public mutating func markSegmentReanchored() {
+        currentRequestDurationSeconds = 0.0
+        currentSegmentProducedText = false
+        consecutiveFastErrorCount = 0
+    }
 }
 
 // MARK: - LocalSpeechRecognizer（Mac 本地离线中文语音识别，独立 speechQueue 零锁冲突）
@@ -787,6 +794,7 @@ public final class LocalSpeechRecognizer: @unchecked Sendable {
     private var lastPartialPushedText: String = ""
     private var lastPartialPushUptime: TimeInterval = 0
     private var hasAudioEnded: Bool = false
+    private var hadReanchorInCurrentTurn: Bool = false
     private var activeRecognizer: SFSpeechRecognizer?
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
@@ -932,12 +940,55 @@ public final class LocalSpeechRecognizer: @unchecked Sendable {
             self.lastPartialPushedText = ""
             self.lastPartialPushUptime = 0
             self.hasAudioEnded = false
+            self.hadReanchorInCurrentTurn = false
             self.setSessionActiveFlag(true)
             self.activeRecognizer = recognizer
 
             self.attachNewRecognitionTaskLocked(turnId: turnId, recognizer: recognizer)
             self.armOrResetChunkInactivityTimerLocked(turnId: turnId)
             onStarted?(true, nil, nil)
+        }
+    }
+
+    /// 光标移动重锚定：在移动输入框光标前，截断旧识别段且绝不向旧光标补发滞后退格/残余增量，
+    /// 彻底清零 textTracker（maxDeletableOnScreen == 0）并切换至全新空缓冲识别任务，避免新光标前文被同音字微调误删。
+    public func reanchorForCursorMoveAsync() async -> Bool {
+        await withCheckedContinuation { cont in
+            speechQueue.async { [weak self] in
+                guard let self else {
+                    cont.resume(returning: false)
+                    return
+                }
+                guard let turnId = self.activeTurnId, !self.hasAudioEnded else {
+                    cont.resume(returning: false)
+                    return
+                }
+                self.cancelPartialTrailingFlushTimerLocked()
+                self.cancelErrorRolloverBackoffTimerLocked()
+                self.armOrResetChunkInactivityTimerLocked(turnId: turnId)
+
+                self.textTracker.reset()
+                self.lastPartialPushedText = ""
+                self.lastPartialPushUptime = 0
+                self.hadReanchorInCurrentTurn = true
+                self.rolloverPolicy.markSegmentReanchored()
+
+                if let recognizer = self.activeRecognizer {
+                    let oldReq = self.recognitionRequest
+                    let oldTask = self.recognitionTask
+                    self.recognitionRequest = nil
+                    self.recognitionTask = nil
+
+                    self.attachNewRecognitionTaskLocked(turnId: turnId, recognizer: recognizer)
+
+                    oldReq?.endAudio()
+                    oldTask?.cancel()
+                } else {
+                    self.requestGeneration &+= 1
+                }
+
+                cont.resume(returning: true)
+            }
         }
     }
 
@@ -949,9 +1000,25 @@ public final class LocalSpeechRecognizer: @unchecked Sendable {
             self.cleanupActiveSessionLocked(cancelTask: true, resolveWaitersAsCancelled: true)
             self.activeTurnId = turnId
             self.hasAudioEnded = false
+            self.hadReanchorInCurrentTurn = false
             self.setSessionActiveFlag(true)
             self.armOrResetChunkInactivityTimerLocked(turnId: turnId)
         }
+    }
+
+    /// 仅用于无语音权限的离线单测：在 speechQueue 上模拟注入一条 partial 文本并执行实时增量上屏
+    public func simulatePartialForTesting(turnId: String, text: String, firstSegmentTimestamp: TimeInterval? = 0.2) {
+        speechQueue.sync {
+            guard self.activeTurnId == turnId, !self.hasAudioEnded else { return }
+            let full = self.textTracker.applyPartial(text: text, firstSegmentTimestamp: firstSegmentTimestamp)
+            self.lastPartialPushedText = full
+            self.emitIncrementalEditLocked(turnId: turnId, targetFullText: full)
+        }
+    }
+
+    /// 仅用于离线单测：读取当前已实时上屏字数（验证重锚定后归零、maxDeletableOnScreen == 0）
+    public var injectedOnScreenCharCountForTesting: Int {
+        speechQueue.sync { textTracker.injectedOnScreen.count }
     }
 
     /// 追加原始 16kHz Int16 mono PCM 二进制分片（按 seq 有序重排喂入，绝不乱序或丢尾）
@@ -1215,12 +1282,21 @@ public final class LocalSpeechRecognizer: @unchecked Sendable {
         if !finalText.isEmpty {
             emitIncrementalEditLocked(turnId: turnId, targetFullText: finalText)
         }
-        let outcome = textTracker.resolveFinalOutcome(
+        var outcome = textTracker.resolveFinalOutcome(
             hasStreamingInjector: hasStreamingInjector,
             durationSeconds: rolloverPolicy.accumulatedDurationSeconds,
             chunkCount: receivedChunkCount,
             rolloverCount: rolloverPolicy.rolloverCount
         )
+        // 若本轮曾因光标移动重锚定，且移动光标后用户未再说话直接停录，视为正常收尾绝不误报 no_speech
+        if !outcome.ok && outcome.errorCode == "no_speech" && hadReanchorInCurrentTurn {
+            outcome = SpeechFinalOutcome(
+                ok: true,
+                text: "",
+                alreadyInjected: true,
+                diagnostics: outcome.diagnostics
+            )
+        }
         completeActiveSessionLocked(turnId: turnId, outcome: outcome)
     }
 
@@ -1271,6 +1347,12 @@ public final class LocalSpeechRecognizer: @unchecked Sendable {
         }
 
         recognitionRequest?.endAudio()
+
+        // 测试模拟态（无真实 SFSpeechRecognizer）直接收敛，避免无谓等待 2.5s 兜底定时器
+        if activeRecognizer == nil && recognitionRequest == nil {
+            finalizeWithCurrentTrackerLocked(turnId: id)
+            return
+        }
 
         finalizeFallbackTimer?.cancel()
         let timer = DispatchSource.makeTimerSource(queue: speechQueue)
@@ -1324,6 +1406,7 @@ public final class LocalSpeechRecognizer: @unchecked Sendable {
         lastPartialPushedText = ""
         lastPartialPushUptime = 0
         hasAudioEnded = false
+        hadReanchorInCurrentTurn = false
         setSessionActiveFlag(false)
         recognitionRequest = nil
         recognitionTask = nil

@@ -3314,6 +3314,125 @@ func testVoiceChunkInactivityWatchdogAndSourceIPAllowlist() {
     }
 }
 
+func testCaptureAndVoiceReanchorEndpoints() {
+    let fm = FileManager.default
+    let tmpDir = fm.temporaryDirectory.appendingPathComponent("screenclip-cap-reanchor-\(UUID().uuidString)", isDirectory: true)
+    try? fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tmpDir) }
+
+    // 1) HTTP 集成验证：POST /api/capture 与 POST /api/voice/reanchor（401 未鉴权 + 200 合法鉴权）
+    let mgr = SunshineManager(executablePath: "/nonexistent/sunshine", configDirectoryURL: tmpDir.appendingPathComponent("conf", isDirectory: true))
+    let ctrl = OfficeCompanionController(sunshineManager: mgr, hostName: "CaptureReanchor-Mac", hardwareActionsEnabled: false)
+    let token = "CAPR7788"
+    let port: UInt16 = 19479
+    let logFile = tmpDir.appendingPathComponent("cap-reanchor.log")
+    let server = OfficeCompanionServer(port: port, token: token, controller: ctrl, logFileURL: logFile)
+    _ = try? server.start()
+    defer { server.stop() }
+    usleep(120_000)
+
+    let reqURL: (String) -> URL = { path in URL(string: "http://127.0.0.1:\(port)\(path)")! }
+
+    let capUnauth = httpRequestSync(url: reqURL("/api/capture"), method: "POST", token: nil, body: Data("{}".utf8))
+    expectEqual(capUnauth.status, 401, "未带 Token 调用 POST /api/capture 必须返回 401")
+
+    let capOK = httpRequestSync(url: reqURL("/api/capture"), method: "POST", token: token, body: Data("{}".utf8))
+    expectEqual(capOK.status, 200, "携带正确 Token 调用 POST /api/capture 应返回 200")
+    if let dict = try? JSONSerialization.jsonObject(with: capOK.data) as? [String: Any] {
+        expectEqual(dict["ok"] as? Bool, true, "POST /api/capture 返回体 ok 必须为 true")
+    } else {
+        expect(false, "POST /api/capture 返回体应为合法 JSON")
+    }
+
+    let reanchorUnauth = httpRequestSync(url: reqURL("/api/voice/reanchor"), method: "POST", token: nil, body: Data("{}".utf8))
+    expectEqual(reanchorUnauth.status, 401, "未带 Token 调用 POST /api/voice/reanchor 必须返回 401")
+
+    let reanchorOK = httpRequestSync(url: reqURL("/api/voice/reanchor"), method: "POST", token: token, body: Data("{}".utf8))
+    expectEqual(reanchorOK.status, 200, "携带正确 Token 调用 POST /api/voice/reanchor 应返回 200")
+    if let dict = try? JSONSerialization.jsonObject(with: reanchorOK.data) as? [String: Any] {
+        expectEqual(dict["ok"] as? Bool, true, "POST /api/voice/reanchor 返回体 ok 必须为 true")
+        expectEqual(dict["reanchored"] as? Bool, true, "POST /api/voice/reanchor 应返回 reanchored=true")
+    } else {
+        expect(false, "POST /api/voice/reanchor 返回体应为合法 JSON")
+    }
+
+    // 2) InputInjector.drainPendingEventsAsync() 零阻塞排空 + LocalSpeechRecognizer 重锚定全链路验证
+    let sem = DispatchSemaphore(value: 0)
+    Task {
+        let injector = InputInjector()
+        await injector.drainPendingEventsAsync()
+
+        let recognizer = LocalSpeechRecognizer()
+        // 无活跃会话时重锚定返回 false
+        let idleReanchor = await recognizer.reanchorForCursorMoveAsync()
+        expectEqual(idleReanchor, false, "无活跃语音会话时 reanchorForCursorMoveAsync 应返回 false")
+
+        // 模拟带真实光标位置的编辑器文档
+        var docChars: [Character] = []
+        var cursorPos = 0
+        var emittedEdits: [(deleteCount: Int, appendText: String)] = []
+        recognizer.onIncrementalInject = { _, deleteCount, appendText in
+            emittedEdits.append((deleteCount, appendText))
+            if deleteCount > 0 {
+                let start = max(0, cursorPos - deleteCount)
+                docChars.removeSubrange(start..<cursorPos)
+                cursorPos = start
+            }
+            if !appendText.isEmpty {
+                let inserted = Array(appendText)
+                docChars.insert(contentsOf: inserted, at: cursorPos)
+                cursorPos += inserted.count
+            }
+        }
+
+        // 启动第 1 轮语音并模拟已上屏「今天测试一段语音」
+        recognizer.startSimulatedSessionForTesting(id: "reanchor-turn-1")
+        recognizer.simulatePartialForTesting(turnId: "reanchor-turn-1", text: "今天测试一段语音", firstSegmentTimestamp: 0.3)
+        expectEqual(String(docChars), "今天测试一段语音", "重锚定前文档应已写入「今天测试一段语音」")
+        expectEqual(recognizer.injectedOnScreenCharCountForTesting, 8, "重锚定前已上屏字数应为 8")
+
+        // 模拟用户在录音中途点击把光标移到「今天|测试一段语音」（位置 2），点击前先触发重锚定
+        let editsBeforeReanchor = emittedEdits.count
+        let didReanchor = await recognizer.reanchorForCursorMoveAsync()
+        expectEqual(didReanchor, true, "活跃语音会话中重锚定必须返回 true")
+        expectEqual(emittedEdits.count, editsBeforeReanchor, "重锚定过程绝不可向旧光标补发任何滞后退格或残余文字")
+        expectEqual(recognizer.injectedOnScreenCharCountForTesting, 0, "重锚定后旧段状态必须清零（maxDeletableOnScreen == 0）")
+
+        // 光标安全移动到位置 2（「今天|测试一段语音」）
+        cursorPos = 2
+
+        // 新识别段在新光标处吐出「我要超」-> 同音字微调「我要炒菜」（仅退 1 字补「炒菜」，数学上绝不吃掉新光标前「今天」）
+        recognizer.simulatePartialForTesting(turnId: "reanchor-turn-1", text: "我要超", firstSegmentTimestamp: 0.1)
+        recognizer.simulatePartialForTesting(turnId: "reanchor-turn-1", text: "我要炒菜", firstSegmentTimestamp: 0.1)
+        let newSegmentEdits = Array(emittedEdits.dropFirst(editsBeforeReanchor))
+        expectEqual(newSegmentEdits.count, 2, "重锚定后新段应产生 2 次增量编辑")
+        if newSegmentEdits.count == 2 {
+            expectEqual(newSegmentEdits[0].deleteCount, 0, "新段首次出字 deleteCount 必须为 0，绝不吃新光标前 1 字")
+            expectEqual(newSegmentEdits[0].appendText, "我要超", "新段首次出字应追加「我要超」")
+            expectEqual(newSegmentEdits[1].deleteCount, 1, "新段同音字微调退格绝不超出新段已写字数")
+            expectEqual(newSegmentEdits[1].appendText, "炒菜", "新段同音微调应补入「炒菜」")
+        }
+        expectEqual(String(docChars), "今天我要炒菜测试一段语音", "重锚定移动光标补说后，新光标前的「今天」必须完好无损")
+
+        let outcome1 = await recognizer.endSessionAndWait(id: "reanchor-turn-1")
+        expect(outcome1.ok && outcome1.alreadyInjected && outcome1.text == "我要炒菜", "重锚定后补说结束应正常收敛为新段文本")
+
+        // 第 2 轮：重锚定后不再说话直接停录 -> 必须返回 ok=true, alreadyInjected=true，绝不误报 no_speech
+        recognizer.startSimulatedSessionForTesting(id: "reanchor-turn-2")
+        recognizer.simulatePartialForTesting(turnId: "reanchor-turn-2", text: "前一句已经说完", firstSegmentTimestamp: 0.2)
+        let didReanchor2 = await recognizer.reanchorForCursorMoveAsync()
+        expectEqual(didReanchor2, true, "第 2 轮重锚定应返回 true")
+        let outcome2 = await recognizer.endSessionAndWait(id: "reanchor-turn-2")
+        expectEqual(outcome2.ok, true, "重锚定后未再说话直接停录必须返回 ok=true，避免误报错误弹窗")
+        expectEqual(outcome2.text, "", "重锚定后未再说话停录 text 应为空串")
+        expectEqual(outcome2.alreadyInjected, true, "重锚定后未再说话停录 alreadyInjected 应为 true")
+        expect(outcome2.errorCode == nil, "重锚定后未再说话停录 errorCode 必须为 nil（绝不误报 no_speech）")
+
+        sem.signal()
+    }
+    _ = sem.wait(timeout: .now() + 5.0)
+}
+
 // MARK: - 入口执行
 
 @main
@@ -3341,6 +3460,7 @@ struct HelperCoreTestsMain {
         testIdleAutoDisconnectFallbackWatchdog()
         testLongSpeechDeduplicationAndDiagnosticsRegression()
         testVoiceChunkInactivityWatchdogAndSourceIPAllowlist()
+        testCaptureAndVoiceReanchorEndpoints()
 
         print("HelperCoreTests completed: \(totalAssertions - failedAssertions)/\(totalAssertions) assertions passed (failed: \(failedAssertions))")
         exit(failedAssertions == 0 ? 0 : 1)

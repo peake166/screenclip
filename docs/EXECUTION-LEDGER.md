@@ -416,3 +416,30 @@
   - **已实测 `pass`**：纯 5G Tailscale IPv6 P2P 真直连远控、切屏与断开归位、19450 入口拒收公网 IPv6、`resign_usb.sh` 实机强制刷新 168h 覆盖装机；
   - **保持 `unverified`（留待日常使用自然观察）**：5G 弱网说话断网触发 20s 静默收尾与 5s 硬超时、Mac 断电冷启动自动恢复待命、60–180s 跨切段极端长语音、10 分钟无操作自动锁屏、方案 B 声音同步真机听感。
 - `L6（7 天长期运行与每周续签观察）`：**`unverified`**
+
+
+---
+
+## 一键截图接力框选与语音中移光标防吃字交付（`2026-12-23 09:57`）
+
+### 1. 本轮需求与双仓改动摘要（Sunshine 仓、桌面 `CaptureUI.swift` 与 `personal-agents` 零改动）
+1. **Mac 仓 `<workspace>/screenclip`（4 文件）**：
+   - `OfficeCompanionServer.swift`：新增受来源 IP 白名单与 `X-SC-Token` 鉴权保护的 `POST /api/capture`（经既有 IPC `screenclip_capture` 直调主程序 `captureSingle()`，零改桌面端截图手感）与 `POST /api/voice/reanchor`（先重锚定再排空 `InputInjector` 队列后返回 200）；
+   - `InputInjector.swift`：新增非阻塞串行队列排空栅栏 `drainPendingEventsAsync()`；
+   - `LocalSpeechRecognizer.swift`：新增 `reanchorForCursorMoveAsync()`（重锚定时立即屏蔽旧识别代次并取消旧任务、清零 `textTracker` 使 `maxDeletableOnScreen == 0`、保留 `chunkQueue` 与整轮 180s 总时长配额、并标记 `hadReanchorInCurrentTurn` 防重锚定后不说话直接停录误报 `no_speech`）；
+   - `HelperCoreTests.swift`：新增 25 项覆盖 `/api/capture`、`/api/voice/reanchor`、队列排空与带光标重锚定零吃前字回归断言，总计 **`795/795`**。
+2. **iOS 仓 `<workspace>/screenclip-mobile`（7 文件）**：
+   - `OfficeModelsAndStore.swift` & `OfficeDuotoneIcons.swift`：新增 `.capture` 截图浮钮与样式 2 双色图标（横屏 `(0.052, 0.17)` 位于左滚轮正上方 `26.1pt` 净空，竖屏 `(0.895, 0.255)` 位于剪贴板正上方，不覆盖老用户既有 7 键排版坐标）；
+   - `OfficeCompanionClient.swift`：新增 `triggerCapture()` 与短超时 `reanchorVoiceForCursorMove(timeoutSeconds: 0.45)`；
+   - `RelativeTouchHandler.h/.m` & `StreamFrameViewController.m` & `OfficePassthroughOverlay.swift`：
+     - 实现 **小屏接力框选状态机**（`AwaitingStart` 轻点定起点锁定左键 → `Selecting` 支持无限次抬手挪回左边/上方续拉或微调 → 轻点或顶部 `[ ✓ ]` 释放左键完成截图；取消/切后台/退流/手势中断严格先发 `Escape` 延时 `60ms` 再发 `BUTTON_ACTION_RELEASE` 杜绝误截与卡左键，并与语音浮钮双向互斥 + 离屏守卫）；
+     - 实现 **语音中左键点击前先 `reanchor`**（仅语音 `.recording / .preparing` 态拦截，经 `OneShotVoiceReanchorClickGuard` 460ms 硬上限确保单次落点不吃新光标前文字；非语音态 100% 保持原 0ms 零延迟路径）。
+
+### 2. 独立审核、同版 L4 验证与双端现役部署实证
+- **独立审核（`independent-reviewer · 16968684-3fad-4755-8b6c-010cae15a1d7`）**：第 1 轮检出横屏 `.capture` 与 `.scrollLeft` 几何重叠 `B1` 及 `N1/N2`；第 2 轮确认全部闭合裁决双仓 **`L1–L3 pass`**；Mac 现役热更事后签收 **`pass`**。
+- **同版 L4 实证**：Mac `-warnings-as-errors` `HelperCoreTests 795/795`、`RemoteControlTests 298/298`、远控严签包与公版纯净包均通过、`/Applications/截图助手.app` 已平滑热更（`PID 15991 / 16000`、`GET /api/status 200`、`POST /api/voice/reanchor 200`）；iOS Release `0 error / 0 warning`，预编签名包（`2026-12-30 08:20 CST` 到期）已覆盖装机至 `iPhone 16`；双仓全量 diff 隐私扫描 `0` 命中。
+
+### 3. 当前分层四态裁决
+- `L1–L4（双仓源码审核、795/795 + 298/298 + iOS Release、Mac 热更、iPhone 装机与双仓推送）`：**`pass`**
+- `L5（真机端到端实测：一键截图接力框选、横竖屏浮钮落位与语音中移光标防吃字）`：**`unverified`**（留待后续日常使用自然检验）
+- `L6（7 天长期运行与每周续签观察）`：**`unverified`**

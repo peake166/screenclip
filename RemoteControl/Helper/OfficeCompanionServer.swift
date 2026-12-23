@@ -2472,6 +2472,11 @@ public final class OfficeCompanionController {
         return inputInjector.performAction(name: "screenclip_clipboard", hotkeyId: "screenclip_clipboard")
     }
 
+    public func triggerCapture() -> Bool {
+        guard hardwareActionsEnabled else { return true }
+        return inputInjector.performAction(name: "screenclip_capture", hotkeyId: "screenclip_capture")
+    }
+
     public func scroll(dx: Double, dy: Double) {
         guard hardwareActionsEnabled else { return }
         inputInjector.handleScroll(dx: dx, dy: dy, smooth: true)
@@ -2609,6 +2614,15 @@ public final class OfficeCompanionController {
             message: outcome.message
         )
         return (outcome.ok, 200, resp, outcome.diagnostics)
+    }
+
+    /// 零竞态光标移动重锚定：先切断旧语音识别段、清零文本追踪器并开新识别任务，再排空 InputInjector 串行队列，
+    /// 确保旧光标上的残余退格/打字 100% 落定后才返回 HTTP 200 给 iPhone 触发移动光标点击。
+    public func reanchorVoiceForCursorMove() async -> Bool {
+        guard hardwareActionsEnabled else { return true }
+        let reanchored = await speechRecognizer.reanchorForCursorMoveAsync()
+        await inputInjector.drainPendingEventsAsync()
+        return reanchored
     }
 
     // MARK: - 5. Sunshine 4 位 PIN 秒配对（stdin 直喂 -0）
@@ -3157,6 +3171,12 @@ public final class OfficeCompanionServer {
             logRequest(req, status: ok ? 200 : 500, err: ok ? nil : "clipboard_invoke_failed")
             sendJSON(conn, status: ok ? 200 : 500, reason: ok ? "OK" : "Internal Server Error", object: ["ok": ok])
 
+        case ("POST", "/api/capture"):
+            controller.recordCompanionActivity()
+            let ok = controller.triggerCapture()
+            logRequest(req, status: ok ? 200 : 500, err: ok ? nil : "capture_invoke_failed")
+            sendJSON(conn, status: ok ? 200 : 500, reason: ok ? "OK" : "Internal Server Error", object: ["ok": ok])
+
         case ("POST", "/api/scroll"):
             guard let payload = try? JSONDecoder().decode(CompanionScrollRequest.self, from: req.body) else {
                 logRequest(req, status: 400, err: "invalid_json")
@@ -3297,6 +3317,12 @@ public final class OfficeCompanionServer {
                 extra: res.diagnostics?.sanitizedLogExtra
             )
             sendEncodable(conn, status: res.status, reason: Self.httpReason(for: res.status), value: res.response)
+
+        case ("POST", "/api/voice/reanchor"):
+            controller.recordCompanionActivity()
+            let reanchored = await controller.reanchorVoiceForCursorMove()
+            logRequest(req, status: 200, err: nil, extra: "reanchored=\(reanchored)")
+            sendJSON(conn, status: 200, reason: "OK", object: ["ok": true, "reanchored": reanchored])
 
         case ("POST", "/api/sunshine/pin"):
             guard let payload = try? JSONDecoder().decode(CompanionSunshinePINRequest.self, from: req.body) else {
